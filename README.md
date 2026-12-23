@@ -11,9 +11,15 @@ StoryFrame AI is a full-stack storytelling and multimedia studio built with Reac
   - Live model discovery (`GET /api/ai/horde/models`), asynchronous submit/check/status polling with progressive backoff, queue/ETA display when returned by AI Horde, cancellation (`DELETE /api/ai/horde/cancel/:id`), and safe server-side R2 image fetching.
   - Default **20 free anonymous images/day per authenticated user** (UTC reset), configurable by administrators in the Admin Panel (`/app/admin`). Completed non-faulted, uncensored jobs are charged once; failed, censored, and cancelled jobs are not charged.
   - No silent fallback to paid providers. Optional BYOK keys remain supported in Provider Settings (`/app/vault`).
+- **Free Stock Image Search (Pixabay & Unsplash)**:
+  - Integrated into **Image Studio** (**Generate** and **Search** tabs), **Video Scene Board** (auto-suggested visual query per scene), and **Book Studio** (page artwork picker).
+  - API keys (`PIXABAY_API_KEY`, `UNSPLASH_ACCESS_KEY`) stay strictly on the backend and can be configured in the Admin Panel (`/app/admin`) or via server environment variables.
+  - **Pixabay**: Enforces `safesearch=true`, caches search responses up to 24 hours, and guards the 100 requests / 60s limit.
+  - **Unsplash**: Hotlinks official `urls.*`, displays photographer & referral attribution (`utm_source=storyframe_ai&utm_medium=referral`), tracks `download_location` via backend proxy on insert, and guards the 50 requests / hour demo limit.
+  - Graceful fallback: if one provider is unconfigured, times out, or hits a rate limit, results from the other provider still load with a clear status notice.
 - **Unified Media Library (`/app/media`)**: Per-user UID-scoped IndexedDB library for images, narration clips, background music, and video exports with inline preview, search, filter, rename, download, copy-to-project, and delete.
 - **Standalone Free Audio Generator (`/app/free-audio`)**: Upload PDF, DOCX, TXT, or images, paste text, choose a supported language and voice, preview, download, and import into video projects.
-- **Video & Storyboard Studios**: Scene ordering (drag-and-drop, up/down, shuffle), include/exclude selection, manual durations, image crop/resize/adjust modal, batch scene generation (max 2 concurrent AI Horde jobs with Stop & Retry Failed), and in-browser MP4 export via FFmpeg.wasm.
+- **Video & Storyboard Studios**: Scene ordering (drag-and-drop, up/down, shuffle), include/exclude selection, manual durations, image crop/resize/adjust modal, batch scene generation, and in-browser MP4 export via FFmpeg.wasm.
 
 ## Local Development
 
@@ -34,6 +40,8 @@ See `.env.example` for supported variables (never commit secrets):
 - `VAULT_ENCRYPTION_KEY`: Optional 32-byte key/passphrase for encrypting in-memory BYOK provider keys (AES-256-GCM).
 - `AI_HORDE_CLIENT_AGENT`: Client-Agent identifier sent to AI Horde API v2 (default `StoryFrameAI:1.0.0:https://storyframe-ai.ai.studio`).
 - `AI_HORDE_DAILY_LIMIT`: Daily free anonymous AI Horde image limit per authenticated user (default `20`).
+- `PIXABAY_API_KEY`: Optional server-side Pixabay API key (obtain from https://pixabay.com/api/docs/).
+- `UNSPLASH_ACCESS_KEY`: Optional server-side Unsplash Access Key (obtain from https://unsplash.com/developers).
 
 ## Scripts
 

@@ -11,12 +11,85 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const JOB_TTL_MS = 30 * 60 * 1000;
 
+export const FREE_PIXEL_BUDGET = 576 * 576; // 331,776 px
+export const FREE_DEFAULT_STEPS = 20;
+export const FREE_DEFAULT_SAMPLER = 'k_euler';
+export const FIRST_ORDER_SAMPLERS = new Set([
+  'k_euler',
+  'k_euler_a',
+  'k_lms',
+  'k_dpm_fast',
+  'DDIM',
+]);
+
+export interface AiHordeSuggestedConfig {
+  aspectRatio: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+  width: number;
+  height: number;
+  steps: number;
+  samplerName: string;
+  model: string;
+  allowDowngrade: boolean;
+}
+
+export const AI_HORDE_FREE_PRESET: AiHordeSuggestedConfig = {
+  aspectRatio: '1:1',
+  width: 512,
+  height: 512,
+  steps: FREE_DEFAULT_STEPS,
+  samplerName: FREE_DEFAULT_SAMPLER,
+  model: 'auto',
+  allowDowngrade: true,
+};
+
+export type AiHordeErrorCode =
+  | 'INSUFFICIENT_KUDOS'
+  | 'NO_WORKERS'
+  | 'RATE_LIMIT'
+  | 'QUOTA_EXCEEDED'
+  | 'AUTH_ERROR'
+  | 'UPSTREAM_UNAVAILABLE'
+  | 'INVALID_REQUEST';
+
+export class AiHordeError extends Error {
+  readonly code: AiHordeErrorCode;
+  readonly httpStatus: number;
+  readonly requiredKudos?: number;
+  readonly suggestedConfig?: AiHordeSuggestedConfig;
+
+  constructor(
+    message: string,
+    opts: {
+      code: AiHordeErrorCode;
+      httpStatus: number;
+      requiredKudos?: number;
+      suggestedConfig?: AiHordeSuggestedConfig;
+    },
+  ) {
+    super(message);
+    this.name = 'AiHordeError';
+    this.code = opts.code;
+    this.httpStatus = opts.httpStatus;
+    this.requiredKudos = opts.requiredKudos;
+    this.suggestedConfig = opts.suggestedConfig;
+  }
+}
+
 export interface AiHordeModelInfo {
   name: string;
   count: number;
   queued: number;
   eta: number;
   performance: number;
+  recommendedSampler: string;
+  isSdxl: boolean;
+}
+
+export interface AiHordeModelsResponse {
+  models: AiHordeModelInfo[];
+  live: boolean;
+  totalWorkers: number;
+  fetchedAt: string;
 }
 
 export interface AiHordeQuotaInfo {
@@ -40,6 +113,8 @@ export interface AiHordeSubmitInput {
   seed?: string;
   width?: number;
   height?: number;
+  allowDowngrade?: boolean;
+  dryRun?: boolean;
 }
 
 export interface AiHordeCheckResult {
@@ -89,7 +164,7 @@ let dailyFreeLimit = Math.max(
 
 const dailyUsage = new Map<string, number>(); // key: `${uid}::${dateUtc}`
 const trackedJobs = new Map<string, TrackedJob>();
-let cachedModels: { items: AiHordeModelInfo[]; fetchedAt: number; live: boolean } | null = null;
+let cachedModels: { items: AiHordeModelInfo[]; totalWorkers: number; fetchedAt: number; live: boolean } | null = null;
 
 function todayUtcKey(): string {
   return new Date().toISOString().slice(0, 10);
@@ -149,20 +224,44 @@ function incrementAnonymousUsage(uid: string): AiHordeQuotaInfo {
 }
 
 export function mapAspectRatioToHordeSize(aspectRatio?: string): { width: number; height: number } {
-  // Multiples of 64 kept safely within anonymous free-worker sweet spot (<= 1024px)
+  // Multiples of 64 kept strictly within AI Horde's free 576x576 (331,776 px) budget
   switch (aspectRatio) {
     case '16:9':
-      return { width: 768, height: 448 };
+      return { width: 576, height: 320 };
     case '9:16':
-      return { width: 448, height: 768 };
+      return { width: 320, height: 576 };
     case '4:3':
-      return { width: 640, height: 512 };
+      return { width: 512, height: 384 };
     case '3:4':
-      return { width: 512, height: 640 };
+      return { width: 384, height: 512 };
     case '1:1':
     default:
       return { width: 512, height: 512 };
   }
+}
+
+export function isRequestWithinFreeBudget(width: number, height: number, steps: number, samplerName: string): boolean {
+  return (
+    width * height <= FREE_PIXEL_BUDGET &&
+    steps <= 22 &&
+    FIRST_ORDER_SAMPLERS.has(samplerName)
+  );
+}
+
+export function getRecommendedSamplerForModel(modelName?: string): string {
+  if (!modelName) return FREE_DEFAULT_SAMPLER;
+  const lower = modelName.toLowerCase();
+  if (/anime|meina|counterfeit|anything|pastel|illust|comic|toon|dreamshaper/.test(lower)) {
+    return 'k_euler_a';
+  }
+  return FREE_DEFAULT_SAMPLER;
+}
+
+export function extractRequiredKudos(message: string): number | undefined {
+  const match = message.match(/requires?\s+([0-9]+(?:\.[0-9]+)?)\s+kudos/i);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  return Number.isFinite(num) ? num : undefined;
 }
 
 export function sanitizeHordeDimension(value: unknown, fallback: number): number {
@@ -229,13 +328,9 @@ export function isAllowedExternalHttpsUrl(rawUrl: string): boolean {
   }
 }
 
-const FALLBACK_MODELS: AiHordeModelInfo[] = [
-  { name: 'ICBINP - I Cant Believe Its Not Photography', count: 1, queued: 0, eta: 30, performance: 0 },
-  { name: 'Dreamshaper', count: 1, queued: 0, eta: 30, performance: 0 },
-  { name: 'AlbedoBase XL (SDXL)', count: 1, queued: 0, eta: 45, performance: 0 },
-  { name: 'Deliberate', count: 1, queued: 0, eta: 30, performance: 0 },
-  { name: 'Anything Diffusion', count: 1, queued: 0, eta: 30, performance: 0 },
-];
+const NSFW_MODEL_PATTERN = /\b(nsfw|hentai|porn|xxx|erotic|furry|yiff|explicit|lewd)\b/i;
+const INCOMPATIBLE_T2I_PATTERN = /\b(inpainting|inpaint|pix2pix|controlnet|depth|upscal|outpaint)\b/i;
+const SDXL_LIKE_PATTERN = /\b(sdxl|xl|flux|pony|turbo|krea|z-image)\b/i;
 
 const ALLOWED_SAMPLERS = new Set([
   'k_euler',
@@ -272,35 +367,93 @@ function buildFinalPrompt(prompt: string, style?: string, negativePrompt?: strin
   return `${styled} ### ${cleanNeg}`;
 }
 
-function parseErrorMessage(rawText: string, status: number): string {
+function parseHordeError(rawText: string, status: number): AiHordeError {
+  let upstreamMsg = '';
+  let rc = '';
   try {
     const parsed = JSON.parse(rawText) as { message?: string; rc?: string };
-    if (parsed.message) return redactApiSecrets(parsed.message);
-    if (parsed.rc) return `AI Horde rejected the request (${parsed.rc}).`;
+    if (parsed.message) upstreamMsg = redactApiSecrets(parsed.message);
+    if (parsed.rc) rc = String(parsed.rc);
   } catch {
     // plain text
   }
-  if (status === 429) {
-    return 'AI Horde is busy right now (rate limit reached). Wait a few seconds and try again.';
+
+  const isKudosError =
+    rc === 'KudosUpfront' ||
+    /requires?\s+[0-9.]+\s+kudos|kudosupfront|insufficient\s+kudos|not enough kudos/i.test(upstreamMsg);
+
+  if (isKudosError) {
+    const requiredKudos = extractRequiredKudos(upstreamMsg);
+    const friendly =
+      upstreamMsg ||
+      'AI Horde rejected this request because its resolution or sampler budget exceeded the free anonymous allowance.';
+    return new AiHordeError(friendly, {
+      code: 'INSUFFICIENT_KUDOS',
+      httpStatus: 422,
+      requiredKudos,
+      suggestedConfig: { ...AI_HORDE_FREE_PRESET },
+    });
   }
-  if (status === 401 || status === 403) {
-    return 'AI Horde rejected the API key. Switch to free anonymous access or re-verify your key in Provider Settings.';
+
+  if (status === 429 || rc === 'TooManyRequests') {
+    return new AiHordeError(
+      upstreamMsg || 'AI Horde is busy right now (rate limit reached). Wait a few seconds and try again.',
+      { code: 'RATE_LIMIT', httpStatus: 429 },
+    );
   }
+
+  if (status === 401 || status === 403 || rc === 'InvalidAPIKey') {
+    return new AiHordeError(
+      upstreamMsg ||
+        'AI Horde rejected the API key. Switch to free anonymous access or re-verify your key in Provider Settings.',
+      { code: 'AUTH_ERROR', httpStatus: 401 },
+    );
+  }
+
   if (status === 503 || status === 502 || status === 504) {
-    return 'AI Horde is temporarily unavailable. Please retry shortly or pick another provider.';
+    return new AiHordeError(
+      upstreamMsg || 'AI Horde is temporarily unavailable. Please retry shortly.',
+      { code: 'UPSTREAM_UNAVAILABLE', httpStatus: 503 },
+    );
   }
-  return `AI Horde returned HTTP ${status}.`;
+
+  if (rc === 'NoWorkersAvailable' || /no.*worker/i.test(upstreamMsg)) {
+    return new AiHordeError(
+      upstreamMsg || 'No active AI Horde workers are currently available for this request.',
+      { code: 'NO_WORKERS', httpStatus: 422, suggestedConfig: { ...AI_HORDE_FREE_PRESET } },
+    );
+  }
+
+  return new AiHordeError(
+    upstreamMsg || (rc ? `AI Horde rejected the request (${rc}).` : `AI Horde returned HTTP ${status}.`),
+    { code: 'INVALID_REQUEST', httpStatus: status >= 400 && status < 600 ? status : 400 },
+  );
 }
 
-export async function getAiHordeModels(forceRefresh = false): Promise<{
-  models: AiHordeModelInfo[];
-  live: boolean;
-  fetchedAt: string;
-}> {
+export function selectAutoModelsFromActive(models: AiHordeModelInfo[]): string[] | undefined {
+  const active = models.filter((m) => m.count > 0 && !INCOMPATIBLE_T2I_PATTERN.test(m.name));
+  if (active.length === 0) return undefined;
+  // Prefer active non-SDXL SFW models with low queue ETA and healthy worker count
+  const standard = active.filter((m) => !m.isSdxl && m.eta <= 600);
+  const pool = standard.length > 0 ? standard : active;
+  const ranked = [...pool].sort(
+    (a, b) =>
+      // Prefer models with >= 2 workers and realistic non-zero ETA over idle ghost workers
+      Number(b.count >= 2) - Number(a.count >= 2) ||
+      a.eta - b.eta ||
+      b.count - a.count ||
+      b.performance - a.performance,
+  );
+  const chosen = ranked.slice(0, 3).map((m) => m.name);
+  return chosen.length > 0 ? chosen : undefined;
+}
+
+export async function getAiHordeModels(forceRefresh = false): Promise<AiHordeModelsResponse> {
   if (!forceRefresh && cachedModels && Date.now() - cachedModels.fetchedAt < MODEL_CACHE_TTL_MS) {
     return {
       models: cachedModels.items,
       live: cachedModels.live,
+      totalWorkers: cachedModels.totalWorkers,
       fetchedAt: new Date(cachedModels.fetchedAt).toISOString(),
     };
   }
@@ -324,29 +477,51 @@ export async function getAiHordeModels(forceRefresh = false): Promise<{
       performance?: number;
       type?: string;
     }>;
-    const filtered = (Array.isArray(raw) ? raw : [])
-      .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0 && Number(m.count) > 0)
-      .map((m) => ({
-        name: String(m.name),
-        count: Math.max(0, Number(m.count) || 0),
-        queued: Math.max(0, Number(m.queued) || 0),
-        eta: Math.max(0, Math.round(Number(m.eta) || 0)),
-        performance: Number(m.performance) || 0,
-      }))
+    const filtered: AiHordeModelInfo[] = (Array.isArray(raw) ? raw : [])
+      .filter((m) => {
+        if (typeof m.name !== 'string' || m.name.trim().length === 0) return false;
+        if (m.type && m.type !== 'image') return false;
+        if (Number(m.count) <= 0) return false;
+        if (NSFW_MODEL_PATTERN.test(m.name)) return false;
+        if (INCOMPATIBLE_T2I_PATTERN.test(m.name)) return false;
+        return true;
+      })
+      .map((m) => {
+        const name = String(m.name).trim();
+        return {
+          name,
+          count: Math.max(0, Number(m.count) || 0),
+          queued: Math.max(0, Number(m.queued) || 0),
+          eta: Math.max(0, Math.round(Number(m.eta) || 0)),
+          performance: Number(m.performance) || 0,
+          recommendedSampler: getRecommendedSamplerForModel(name),
+          isSdxl: SDXL_LIKE_PATTERN.test(name),
+        };
+      })
       .sort((a, b) => b.count - a.count || a.eta - b.eta)
       .slice(0, 40);
 
-    const items = filtered.length > 0 ? filtered : FALLBACK_MODELS;
-    cachedModels = { items, fetchedAt: Date.now(), live: filtered.length > 0 };
+    const totalWorkers = filtered.reduce((acc, m) => acc + m.count, 0);
+    cachedModels = {
+      items: filtered,
+      totalWorkers,
+      fetchedAt: Date.now(),
+      live: true,
+    };
     return {
-      models: items,
-      live: filtered.length > 0,
+      models: filtered,
+      live: true,
+      totalWorkers,
       fetchedAt: new Date(cachedModels.fetchedAt).toISOString(),
     };
   } catch {
+    // Do NOT fabricate offline fallback models — report live: false truthfully
+    const staleItems = cachedModels?.items || [];
+    const staleWorkers = cachedModels?.totalWorkers || 0;
     return {
-      models: cachedModels?.items || FALLBACK_MODELS,
+      models: staleItems,
       live: false,
+      totalWorkers: staleWorkers,
       fetchedAt: new Date(cachedModels?.fetchedAt || Date.now()).toISOString(),
     };
   }
@@ -359,6 +534,11 @@ export async function submitAiHordeJob(
   id: string;
   usesAnonymous: boolean;
   model: string;
+  width: number;
+  height: number;
+  steps: number;
+  samplerName: string;
+  allowDowngrade: boolean;
   message?: string;
   quota: AiHordeQuotaInfo;
 }> {
@@ -367,25 +547,49 @@ export async function submitAiHordeJob(
   const quotaBefore = getAiHordeQuota(uid);
 
   if (usesAnonymous && quotaBefore.remaining <= 0) {
-    throw new Error(
-      `Daily free image allowance reached (${quotaBefore.used}/${quotaBefore.limit}). Try again tomorrow (UTC) or add an optional key in Provider Settings.`,
+    throw new AiHordeError(
+      `Daily free image allowance reached (${quotaBefore.used}/${quotaBefore.limit}). Try again tomorrow (UTC) or add an optional AI Horde key in Provider Settings.`,
+      { code: 'QUOTA_EXCEEDED', httpStatus: 429 },
     );
   }
 
   const defaults = mapAspectRatioToHordeSize(input.aspectRatio);
   const width = input.width ? sanitizeHordeDimension(input.width, defaults.width) : defaults.width;
   const height = input.height ? sanitizeHordeDimension(input.height, defaults.height) : defaults.height;
-  // Anonymous requests stay within common fast worker limits (<= 30 steps) unless BYOK
+  // Free-tier defaults: 20 sampling steps, single image (n: 1), compatible first-order sampler
   const maxSteps = usesAnonymous ? 30 : 50;
-  const steps = Math.max(10, Math.min(maxSteps, Math.round(Number(input.steps) || 24)));
+  const steps = Math.max(10, Math.min(maxSteps, Math.round(Number(input.steps) || FREE_DEFAULT_STEPS)));
   const cfgScale = Math.max(1, Math.min(20, Number(input.cfgScale) || 7));
-  const samplerName =
-    input.samplerName && ALLOWED_SAMPLERS.has(input.samplerName) ? input.samplerName : 'k_euler';
   const requestedModel = input.model?.trim();
-  const models =
-    requestedModel && requestedModel !== 'auto' && requestedModel !== 'aihorde-auto'
-      ? [requestedModel]
+  const isAutoModel = !requestedModel || requestedModel === 'auto' || requestedModel === 'aihorde-auto';
+
+  // Validate explicit model choice against live active workers when cache is populated
+  if (!isAutoModel && cachedModels && cachedModels.live) {
+    const match = cachedModels.items.find((m) => m.name === requestedModel);
+    if (!match || match.count <= 0) {
+      throw new AiHordeError(
+        `No active AI Horde workers are currently running "${requestedModel}". Switch to Auto or pick an active model.`,
+        {
+          code: 'NO_WORKERS',
+          httpStatus: 422,
+          suggestedConfig: { ...AI_HORDE_FREE_PRESET },
+        },
+      );
+    }
+  }
+
+  const models = !isAutoModel
+    ? [requestedModel]
+    : cachedModels?.live
+      ? selectAutoModelsFromActive(cachedModels.items)
       : undefined;
+
+  const recommendedSampler = getRecommendedSamplerForModel(models?.[0]);
+  const samplerName =
+    input.samplerName && ALLOWED_SAMPLERS.has(input.samplerName)
+      ? input.samplerName
+      : recommendedSampler;
+  const allowDowngrade = input.allowDowngrade !== false;
 
   const params: Record<string, unknown> = {
     sampler_name: samplerName,
@@ -408,6 +612,8 @@ export async function submitAiHordeJob(
     slow_workers: true,
     r2: true,
     shared: false,
+    allow_downgrade: allowDowngrade,
+    ...(input.dryRun ? { dry_run: true } : {}),
     ...(models ? { models } : {}),
   };
 
@@ -420,12 +626,29 @@ export async function submitAiHordeJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(parseErrorMessage(rawText, resp.status));
+    throw parseHordeError(rawText, resp.status);
   }
 
   const parsed = JSON.parse(rawText) as { id?: string; message?: string };
+  if (input.dryRun) {
+    return {
+      id: 'dry-run',
+      usesAnonymous,
+      model: models?.[0] || 'auto',
+      width,
+      height,
+      steps,
+      samplerName,
+      allowDowngrade,
+      message: parsed.message,
+      quota: getAiHordeQuota(uid),
+    };
+  }
   if (!parsed.id) {
-    throw new Error('AI Horde did not return a job ID.');
+    throw new AiHordeError('AI Horde did not return a job ID.', {
+      code: 'UPSTREAM_UNAVAILABLE',
+      httpStatus: 502,
+    });
   }
 
   const jobId = sanitizeHordeJobId(parsed.id);
@@ -445,6 +668,11 @@ export async function submitAiHordeJob(
     id: jobId,
     usesAnonymous,
     model: chosenModel,
+    width,
+    height,
+    steps,
+    samplerName,
+    allowDowngrade,
     message: parsed.message,
     quota: getAiHordeQuota(uid),
   };
@@ -472,7 +700,7 @@ export async function checkAiHordeJob(uid: string, rawJobId: string): Promise<Ai
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(parseErrorMessage(rawText, resp.status));
+    throw parseHordeError(rawText, resp.status);
   }
   const data = JSON.parse(rawText) as {
     done?: boolean;
@@ -515,7 +743,7 @@ export async function getAiHordeJobStatus(uid: string, rawJobId: string): Promis
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(parseErrorMessage(rawText, resp.status));
+    throw parseHordeError(rawText, resp.status);
   }
   const data = JSON.parse(rawText) as {
     done?: boolean;

@@ -36,6 +36,7 @@ import {
   updateAdminRuntimeSettings,
 } from './server/adminStore.ts';
 import {
+  AiHordeError,
   cancelAiHordeJob,
   checkAiHordeJob,
   fetchAiHordeImageAsDataUrl,
@@ -44,6 +45,21 @@ import {
   getAiHordeQuota,
   submitAiHordeJob,
 } from './server/aiHorde.ts';
+import {
+  PIXABAY_CATEGORIES,
+  PIXABAY_COLORS,
+  deleteAdminStockKey,
+  fetchStockImageAsDataUrl,
+  getAllStockProviderStatuses,
+  getEnabledStockProvidersSummary,
+  getUnsplashTier,
+  sanitizeSecretOutput,
+  saveAdminStockKey,
+  searchStockImages,
+  setUnsplashTier,
+  testStockProviderConnection,
+  trackUnsplashDownload,
+} from './server/stockImages.ts';
 
 const app = express();
 const APP_ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -138,6 +154,8 @@ const aiLimiter = createRateLimiter(45, 10 * 60 * 1000);
 const hordePollLimiter = createRateLimiter(180, 5 * 60 * 1000);
 const vaultLimiter = createRateLimiter(25, 10 * 60 * 1000);
 const contactLimiter = createRateLimiter(10, 15 * 60 * 1000);
+const stockSearchLimiter = createRateLimiter(60, 60 * 1000);
+const stockActionLimiter = createRateLimiter(40, 60 * 1000);
 
 // Health & Provider Registry
 app.get('/api/health', (_req, res) => {
@@ -420,6 +438,7 @@ const hordeSubmitSchema = z.object({
   seed: z.string().max(32).optional(),
   width: z.number().int().min(256).max(1024).optional(),
   height: z.number().int().min(256).max(1024).optional(),
+  allowDowngrade: z.boolean().optional(),
 });
 
 app.post('/api/ai/horde/submit', requireAuth, aiLimiter, async (req, res) => {
@@ -433,6 +452,16 @@ app.post('/api/ai/horde/submit', requireAuth, aiLimiter, async (req, res) => {
     res.status(202).json(result);
   } catch (err) {
     recordSafeError('/api/ai/horde/submit', err);
+    if (err instanceof AiHordeError) {
+      res.status(err.httpStatus).json({
+        error: redactApiSecrets(err.message),
+        code: err.code,
+        requiredKudos: err.requiredKudos,
+        suggestedConfig: err.suggestedConfig,
+        quota: getAiHordeQuota(req.user!.uid),
+      });
+      return;
+    }
     const msg = err instanceof Error ? redactApiSecrets(err.message) : 'Could not submit AI Horde job.';
     const status = msg.toLowerCase().includes('allowance reached') ? 429 : 400;
     res.status(status).json({ error: msg, quota: getAiHordeQuota(req.user!.uid) });
@@ -584,6 +613,166 @@ app.post('/api/admin/config', requireAuth, requireAdmin, (req, res) => {
   }
   const updated = updateAdminRuntimeSettings(parsed.data);
   res.json({ ok: true, ...updated });
+});
+
+// Stock Image Search (Pixabay + Unsplash) — Keys remain strictly server-side
+const stockProviderEnum = z.enum(['pixabay', 'unsplash']);
+
+app.get('/api/stock-images/status', requireAuth, (_req, res) => {
+  res.json({
+    enabled: getEnabledStockProvidersSummary(),
+    categories: PIXABAY_CATEGORIES,
+    colors: PIXABAY_COLORS,
+  });
+});
+
+const stockSearchSchema = z.object({
+  q: z.string().trim().min(1).max(120),
+  provider: z.enum(['all', 'pixabay', 'unsplash']).default('all'),
+  type: z.enum(['all', 'photo', 'illustration', 'vector']).default('all'),
+  orientation: z.enum(['all', 'landscape', 'portrait', 'square']).default('all'),
+  category: z.string().max(32).optional(),
+  colors: z.string().max(32).optional(),
+  page: z.coerce.number().int().min(1).max(50).default(1),
+  perPage: z.coerce.number().int().min(3).max(30).default(18),
+});
+
+app.get('/api/stock-images/search', requireAuth, stockSearchLimiter, async (req, res) => {
+  const parsed = stockSearchSchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid search term (1–120 characters) and filter options.' });
+    return;
+  }
+  try {
+    const data = await searchStockImages({
+      query: parsed.data.q,
+      provider: parsed.data.provider,
+      imageType: parsed.data.type,
+      orientation: parsed.data.orientation,
+      category: parsed.data.category,
+      colors: parsed.data.colors,
+      page: parsed.data.page,
+      perPage: parsed.data.perPage,
+    });
+    res.json(data);
+  } catch (err) {
+    recordSafeError('/api/stock-images/search', err);
+    res.status(502).json({ error: 'Could not search stock image providers right now.' });
+  }
+});
+
+app.post('/api/stock-images/unsplash/track-download', requireAuth, stockActionLimiter, async (req, res) => {
+  const parsed = z.object({ downloadLocation: z.string().url().max(1024) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid download tracking URL.' });
+    return;
+  }
+  try {
+    const result = await trackUnsplashDownload(parsed.data.downloadLocation);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/stock-images/unsplash/track-download', err);
+    res.status(400).json({
+      ok: false,
+      message: err instanceof Error ? sanitizeSecretOutput(err.message) : 'Invalid tracking request.',
+    });
+  }
+});
+
+app.post('/api/stock-images/fetch', requireAuth, stockActionLimiter, async (req, res) => {
+  const parsed = z.object({ url: z.string().url().max(2048) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid stock image URL.' });
+    return;
+  }
+  try {
+    const result = await fetchStockImageAsDataUrl(parsed.data.url);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/stock-images/fetch', err);
+    res.status(400).json({
+      error: err instanceof Error ? sanitizeSecretOutput(err.message) : 'Could not fetch stock image.',
+    });
+  }
+});
+
+// Admin-Only Stock Image Provider Configuration
+app.get('/api/admin/stock-providers', requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    providers: getAllStockProviderStatuses(),
+    unsplashTier: getUnsplashTier(),
+  });
+});
+
+app.post('/api/admin/stock-providers/tier', requireAuth, requireAdmin, vaultLimiter, (req, res) => {
+  const parsed = z
+    .object({
+      provider: z.literal('unsplash'),
+      tier: z.enum(['demo', 'production']),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Tier must be "demo" or "production" for Unsplash.' });
+    return;
+  }
+  const status = setUnsplashTier(parsed.data.tier);
+  res.json({
+    ok: true,
+    status,
+    unsplashTier: getUnsplashTier(),
+    providers: getAllStockProviderStatuses(),
+  });
+});
+
+app.post('/api/admin/stock-providers/save', requireAuth, requireAdmin, vaultLimiter, (req, res) => {
+  const parsed = z
+    .object({
+      provider: stockProviderEnum,
+      apiKey: z.string().trim().min(8).max(260),
+    })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid API key (8–260 characters, no spaces).' });
+    return;
+  }
+  try {
+    const status = saveAdminStockKey(parsed.data.provider, parsed.data.apiKey);
+    res.json({ ok: true, status, providers: getAllStockProviderStatuses() });
+  } catch (err) {
+    recordSafeError('/api/admin/stock-providers/save', err);
+    res.status(400).json({
+      error: err instanceof Error ? sanitizeSecretOutput(err.message) : 'Could not save key.',
+    });
+  }
+});
+
+app.post('/api/admin/stock-providers/test', requireAuth, requireAdmin, vaultLimiter, async (req, res) => {
+  const parsed = z.object({ provider: stockProviderEnum }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid stock image provider.' });
+    return;
+  }
+  try {
+    const result = await testStockProviderConnection(parsed.data.provider);
+    res.json({ ...result, providers: getAllStockProviderStatuses() });
+  } catch (err) {
+    recordSafeError('/api/admin/stock-providers/test', err);
+    res.status(400).json({
+      ok: false,
+      message: err instanceof Error ? sanitizeSecretOutput(err.message) : 'Connection test failed.',
+      providers: getAllStockProviderStatuses(),
+    });
+  }
+});
+
+app.delete('/api/admin/stock-providers/:provider', requireAuth, requireAdmin, vaultLimiter, (req, res) => {
+  const parsed = stockProviderEnum.safeParse(req.params.provider);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid stock image provider.' });
+    return;
+  }
+  const status = deleteAdminStockKey(parsed.data);
+  res.json({ ok: true, status, providers: getAllStockProviderStatuses() });
 });
 
 // Vite / Static Frontend Setup

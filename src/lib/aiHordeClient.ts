@@ -1,4 +1,53 @@
-import { apiRequest } from './apiClient';
+import { ApiRequestError, apiRequest } from './apiClient';
+
+export type AiHordeAspectRatio = '16:9' | '9:16' | '4:3' | '3:4' | '1:1';
+
+export interface AiHordeSuggestedConfig {
+  aspectRatio: AiHordeAspectRatio;
+  width: number;
+  height: number;
+  steps: number;
+  samplerName: string;
+  model: string;
+  allowDowngrade: boolean;
+}
+
+export const FREE_DEFAULT_STEPS = 20;
+export const FREE_DEFAULT_SAMPLER = 'k_euler';
+
+export const FREE_ASPECT_SIZES: Record<AiHordeAspectRatio, { width: number; height: number; label: string }> = {
+  '1:1': { width: 512, height: 512, label: '1:1 Square (512×512 · Free default)' },
+  '16:9': { width: 576, height: 320, label: '16:9 Widescreen (576×320 · Free budget)' },
+  '4:3': { width: 512, height: 384, label: '4:3 Classic (512×384 · Free budget)' },
+  '3:4': { width: 384, height: 512, label: '3:4 Book / Portrait (384×512 · Free budget)' },
+  '9:16': { width: 320, height: 576, label: '9:16 Vertical (320×576 · Free budget)' },
+};
+
+export const ADVANCED_RESOLUTION_OPTIONS: Array<{
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  aspectRatio: AiHordeAspectRatio;
+  requiresHigherBudget: boolean;
+}> = [
+  { id: 'free-default', label: 'Use aspect ratio free preset (recommended)', width: 0, height: 0, aspectRatio: '1:1', requiresHigherBudget: false },
+  { id: '576x576', label: '576×576 Square (max free pixel limit)', width: 576, height: 576, aspectRatio: '1:1', requiresHigherBudget: false },
+  { id: '768x448', label: '768×448 Widescreen (may need kudos)', width: 768, height: 448, aspectRatio: '16:9', requiresHigherBudget: true },
+  { id: '640x512', label: '640×512 Classic (may need kudos)', width: 640, height: 512, aspectRatio: '4:3', requiresHigherBudget: true },
+  { id: '768x768', label: '768×768 High Square (requires kudos / BYOK)', width: 768, height: 768, aspectRatio: '1:1', requiresHigherBudget: true },
+  { id: '1024x576', label: '1024×576 HD Wide (requires kudos / BYOK)', width: 1024, height: 576, aspectRatio: '16:9', requiresHigherBudget: true },
+];
+
+export const AI_HORDE_FREE_RETRY_PRESET: AiHordeSuggestedConfig = {
+  aspectRatio: '1:1',
+  width: 512,
+  height: 512,
+  steps: FREE_DEFAULT_STEPS,
+  samplerName: FREE_DEFAULT_SAMPLER,
+  model: 'auto',
+  allowDowngrade: true,
+};
 
 export interface AiHordeModelInfo {
   name: string;
@@ -6,6 +55,8 @@ export interface AiHordeModelInfo {
   queued: number;
   eta: number;
   performance: number;
+  recommendedSampler?: string;
+  isSdxl?: boolean;
 }
 
 export interface AiHordeQuotaInfo {
@@ -24,8 +75,30 @@ export type AiHordeJobPhase =
   | 'generating'
   | 'fetching'
   | 'completed'
+  | 'unavailable'
   | 'failed'
   | 'cancelled';
+
+export class AiHordeClientError extends Error {
+  readonly code: string;
+  readonly requiredKudos?: number;
+  readonly suggestedConfig?: AiHordeSuggestedConfig;
+
+  constructor(
+    message: string,
+    opts: {
+      code?: string;
+      requiredKudos?: number;
+      suggestedConfig?: AiHordeSuggestedConfig;
+    } = {},
+  ) {
+    super(message);
+    this.name = 'AiHordeClientError';
+    this.code = opts.code || 'INVALID_REQUEST';
+    this.requiredKudos = opts.requiredKudos;
+    this.suggestedConfig = opts.suggestedConfig;
+  }
+}
 
 export interface AiHordeProgressUpdate {
   jobId?: string;
@@ -41,12 +114,15 @@ export interface AiHordeRequestOptions {
   prompt: string;
   negativePrompt?: string;
   style?: string;
-  aspectRatio?: '16:9' | '9:16' | '4:3' | '3:4' | '1:1';
+  aspectRatio?: AiHordeAspectRatio;
+  width?: number;
+  height?: number;
   model?: string;
   steps?: number;
   cfgScale?: number;
   samplerName?: string;
   seed?: string;
+  allowDowngrade?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
   onProgress?: (update: AiHordeProgressUpdate) => void;
@@ -93,6 +169,7 @@ interface StatusResponse extends CheckResponse {
 export async function fetchAiHordeModels(forceRefresh = false): Promise<{
   models: AiHordeModelInfo[];
   live: boolean;
+  totalWorkers: number;
   fetchedAt: string;
 }> {
   return apiRequest(`/api/ai/horde/models${forceRefresh ? '?refresh=1' : ''}`, {
@@ -183,17 +260,39 @@ export async function generateImageWithAiHorde(
     message: 'Sending request to AI Horde...',
   });
 
-  const submitted = await apiRequest<{
+  let submitted: {
     id: string;
     usesAnonymous: boolean;
     model: string;
     message?: string;
     quota: AiHordeQuotaInfo;
-  }>('/api/ai/horde/submit', {
-    method: 'POST',
-    body: submitFields,
-    signal,
-  });
+  };
+  try {
+    submitted = await apiRequest('/api/ai/horde/submit', {
+      method: 'POST',
+      body: {
+        ...submitFields,
+        allowDowngrade: submitFields.allowDowngrade !== false,
+      },
+      signal,
+    });
+  } catch (err) {
+    // NEVER auto-resubmit rejected requests; surface structured error so UI can show recovery card
+    if (err instanceof ApiRequestError) {
+      const suggested =
+        err.suggestedConfig && typeof err.suggestedConfig === 'object'
+          ? (err.suggestedConfig as unknown as AiHordeSuggestedConfig)
+          : err.code === 'INSUFFICIENT_KUDOS' || err.code === 'NO_WORKERS'
+            ? { ...AI_HORDE_FREE_RETRY_PRESET }
+            : undefined;
+      throw new AiHordeClientError(err.message, {
+        code: err.code,
+        requiredKudos: err.requiredKudos,
+        suggestedConfig: suggested,
+      });
+    }
+    throw err;
+  }
 
   const jobId = submitted.id;
   onJobCreated?.(jobId);
@@ -208,7 +307,7 @@ export async function generateImageWithAiHorde(
         throw new DOMException('Cancelled', 'AbortError');
       }
 
-      // Progressive backoff: 2.5s -> 3.5s -> 5s -> 6s cap
+      // Progressive backoff: 2s -> 3s -> 4.5s -> 6s cap
       const delayMs = attempt === 0 ? 2000 : attempt < 3 ? 3000 : attempt < 6 ? 4500 : 6000;
       await waitWithAbort(delayMs, signal);
       attempt += 1;
@@ -220,13 +319,30 @@ export async function generateImageWithAiHorde(
 
       if (!check.isPossible && !check.done) {
         await cancelAiHordeJobClient(jobId);
-        throw new Error(
-          'No active AI Horde workers currently match this model or size. Try Auto mode or another aspect ratio.',
+        onProgress?.({
+          jobId,
+          phase: 'unavailable',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: false,
+          quota: check.quota,
+          message:
+            'No active AI Horde workers currently match this model or size. Try Auto mode with the free 512×512 preset.',
+        });
+        throw new AiHordeClientError(
+          'No active AI Horde workers currently match this model or size. Try Auto mode with the free 512×512 preset.',
+          {
+            code: 'NO_WORKERS',
+            suggestedConfig: { ...AI_HORDE_FREE_RETRY_PRESET },
+          },
         );
       }
 
       if (check.faulted) {
-        throw new Error('The AI Horde worker reported a generation error. Please retry.');
+        throw new AiHordeClientError(
+          'The AI Horde worker reported a generation error. Please retry.',
+          { code: 'UPSTREAM_UNAVAILABLE' },
+        );
       }
 
       if (check.done) {

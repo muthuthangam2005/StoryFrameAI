@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowRight, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -10,6 +11,10 @@ import {
   updateFeedbackStatus,
   updateReportStatus,
 } from '../../lib/projectService';
+import {
+  fetchAdminStockProviders,
+  type StockProviderPublicStatus,
+} from '../../lib/stockImageClient';
 
 interface RuntimeOverview {
   uptimeSeconds: number;
@@ -45,18 +50,21 @@ export function AdminPanelPage() {
   const [aiHordeLimitInput, setAiHordeLimitInput] = useState(20);
   const [savingHordeLimit, setSavingHordeLimit] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [stockProviders, setStockProviders] = useState<StockProviderPublicStatus[]>([]);
 
   const loadAdminData = async () => {
     setLoading(true);
     try {
-      const [rt, fsStats] = await Promise.all([
+      const [rt, fsStats, stockRes] = await Promise.all([
         apiRequest<RuntimeOverview>('/api/admin/overview'),
         fetchAdminFirestoreStats(),
+        fetchAdminStockProviders().catch(() => ({ providers: [] as StockProviderPublicStatus[] })),
       ]);
       setRuntime(rt);
       if (typeof rt.aiHordeDailyLimit === 'number') {
         setAiHordeLimitInput(rt.aiHordeDailyLimit);
       }
+      setStockProviders(stockRes.providers || []);
       setUserCount(fsStats.userCount);
       setProjectCount(fsStats.projectCount);
       setFeedbackList(fsStats.feedbackList);
@@ -216,6 +224,44 @@ export function AdminPanelPage() {
             </button>
           </div>
         </form>
+
+        {/* Stock Image Providers Summary Link */}
+        <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-2">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Stock Image Search Providers (Pixabay &amp; Unsplash)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Manage server-side API keys, Unsplash Demo/Production rate-limit tiers, and per-provider usage tracking on the dedicated settings page.
+            </p>
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {stockProviders.map((sp) => (
+                <span
+                  key={sp.provider}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-700 dark:text-slate-300 font-mono-num"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      sp.status === 'connected'
+                        ? 'bg-emerald-500'
+                        : sp.configured
+                          ? 'bg-indigo-500'
+                          : 'bg-slate-400'
+                    }`}
+                  />
+                  {sp.label}: {sp.configured ? `••••${sp.last4} (${sp.status.replace('_', ' ')})` : 'not configured'}
+                </span>
+              ))}
+            </div>
+          </div>
+          <Link
+            to="/app/admin/stock-providers"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white whitespace-nowrap shrink-0"
+          >
+            Manage Providers
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
 
         {/* Global Config & Feature Flags */}
         <form

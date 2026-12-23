@@ -22,6 +22,22 @@ export interface CharacterItem {
   visualDescription: string;
 }
 
+export interface StockImageAttribution {
+  provider: 'pixabay' | 'unsplash';
+  externalId: string;
+  originalUrl: string;
+  thumbnailUrl?: string;
+  photographer: string;
+  photographerUrl: string;
+  pageUrl: string;
+  sourceName: string;
+  sourceUrl: string;
+  licenseNote: string;
+  downloadLocation?: string;
+  cachedAt: string;
+  expiresAt?: string;
+}
+
 export interface SceneItem {
   id: string;
   sceneNumber: number;
@@ -36,6 +52,7 @@ export interface SceneItem {
   imagePrompt: string;
   durationSec: number;
   mediaAssetId?: string;
+  imageAttribution?: StockImageAttribution;
   audioAssetId?: string;
   audioDurationSec?: number;
   includeInVideo?: boolean;
@@ -69,6 +86,7 @@ export interface ComicPage {
   bodyText?: string;
   caption?: string;
   mediaAssetId?: string;
+  imageAttribution?: StockImageAttribution;
   bookLayout?: BookPageLayout;
   imagePrompt?: string;
 }

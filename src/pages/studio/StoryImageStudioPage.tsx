@@ -11,6 +11,7 @@ import {
   RefreshCw,
   RotateCw,
   Save,
+  Search,
   Sparkles,
   Square,
   Upload,
@@ -19,6 +20,7 @@ import { Link } from 'react-router-dom';
 import { StudioLayout } from '../../components/StudioLayout';
 import { VideoStepSwitcher } from '../../components/VideoStepSwitcher';
 import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
+import { AiHordeRecoveryCard, formatHordePhaseLabel } from '../../components/AiHordeRecoveryCard';
 import {
   ImageCropAdjustModal,
   validateImageUploadFile,
@@ -29,17 +31,30 @@ import { useToast } from '../../context/ToastContext';
 import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/useProviderData';
 import { apiRequest } from '../../lib/apiClient';
 import {
+  ADVANCED_RESOLUTION_OPTIONS,
+  AI_HORDE_FREE_RETRY_PRESET,
+  AiHordeClientError,
+  FREE_ASPECT_SIZES,
+  FREE_DEFAULT_SAMPLER,
+  FREE_DEFAULT_STEPS,
   fetchAiHordeModels,
   fetchAiHordeQuota,
   generateImageWithAiHorde,
   isSafeUserImageUrl,
+  type AiHordeAspectRatio,
   type AiHordeModelInfo,
   type AiHordeProgressUpdate,
   type AiHordeQuotaInfo,
+  type AiHordeSuggestedConfig,
 } from '../../lib/aiHordeClient';
 import { downloadBlob, sanitizeFilename } from '../../lib/exporters';
 import { saveMediaAsset } from '../../lib/mediaDb';
-import type { QuotaSnapshot } from '../../types/storyframe';
+import {
+  StockImageSearchPanel,
+  type SelectedStockImagePayload,
+} from '../../components/StockImageSearchPanel';
+import { StockImageAttributionBadge } from '../../components/StockImageAttributionBadge';
+import type { QuotaSnapshot, StockImageAttribution } from '../../types/storyframe';
 
 const STYLE_OPTIONS = [
   'Editorial Illustration',
@@ -75,14 +90,17 @@ export function StoryImageStudioPage() {
   const [selectedModelKey, setSelectedModelKey] = useState(makeModelKey('aihorde', 'auto'));
   const [prompt, setPrompt] = useState('');
   const [style, setStyle] = useState('Editorial Illustration');
-  const [aspectRatio, setAspectRatio] = useState<'16:9' | '1:1' | '4:3' | '3:4' | '9:16'>('16:9');
+  const [aspectRatio, setAspectRatio] = useState<AiHordeAspectRatio>('1:1');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  // Advanced settings
+  // Advanced settings (free-tier defaults: 512x512, 20 steps, k_euler, allow_downgrade=true)
   const [negativePrompt, setNegativePrompt] = useState('');
   const [hordeModel, setHordeModel] = useState('auto');
-  const [steps, setSteps] = useState(24);
+  const [advancedResId, setAdvancedResId] = useState('free-default');
+  const [steps, setSteps] = useState(FREE_DEFAULT_STEPS);
   const [cfgScale, setCfgScale] = useState(7);
+  const [samplerName, setSamplerName] = useState(FREE_DEFAULT_SAMPLER);
+  const [allowDowngrade, setAllowDowngrade] = useState(true);
   const [seed, setSeed] = useState('');
   const [resolution, setResolution] = useState('1K');
 
@@ -90,6 +108,8 @@ export function StoryImageStudioPage() {
   const [hordeQuota, setHordeQuota] = useState<AiHordeQuotaInfo | null>(null);
   const [hordeModels, setHordeModels] = useState<AiHordeModelInfo[]>([]);
   const [hordeModelsLive, setHordeModelsLive] = useState<boolean>(false);
+  const [hordeModelsLoading, setHordeModelsLoading] = useState<boolean>(false);
+  const [hordeTotalWorkers, setHordeTotalWorkers] = useState<number>(0);
   const [jobState, setJobState] = useState<AiHordeProgressUpdate>({
     phase: 'idle',
     queuePosition: null,
@@ -97,12 +117,24 @@ export function StoryImageStudioPage() {
     isPossible: true,
   });
   const [jobError, setJobError] = useState<string | null>(null);
+  const [recoveryInfo, setRecoveryInfo] = useState<{
+    code?: string;
+    message: string;
+    requiredKudos?: number;
+    suggestedConfig: AiHordeSuggestedConfig;
+  } | null>(null);
   const [generating, setGenerating] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
+  // Studio mode tab: AI generation vs free stock image search
+  const [studioTab, setStudioTab] = useState<'generate' | 'search'>('generate');
+
   // Gallery & editor
-  const [gallery, setGallery] = useState<Array<{ url: string; meta: string; promptUsed: string }>>([]);
+  const [gallery, setGallery] = useState<
+    Array<{ url: string; meta: string; promptUsed: string; attribution?: StockImageAttribution }>
+  >([]);
   const [activeImageUrl, setActiveImageUrl] = useState<string | null>(null);
+  const [activeAttribution, setActiveAttribution] = useState<StockImageAttribution | null>(null);
   const [importUrl, setImportUrl] = useState('');
   const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
   const [imageLoadError, setImageLoadError] = useState(false);
@@ -130,16 +162,30 @@ export function StoryImageStudioPage() {
     : undefined;
   const providerReady = isAiHorde || Boolean(providerVault?.verified);
 
+  const refreshHordeModels = async (force = false) => {
+    setHordeModelsLoading(true);
+    try {
+      const res = await fetchAiHordeModels(force);
+      const active = (res.models || []).filter((m) => m.count > 0);
+      setHordeModels(active);
+      setHordeModelsLive(res.live);
+      setHordeTotalWorkers(res.totalWorkers || active.reduce((acc, m) => acc + m.count, 0));
+      setHordeModel((current) =>
+        current !== 'auto' && !active.some((m) => m.name === current) ? 'auto' : current,
+      );
+    } catch {
+      setHordeModelsLive(false);
+      setHordeTotalWorkers(0);
+    } finally {
+      setHordeModelsLoading(false);
+    }
+  };
+
   useEffect(() => {
     void fetchAiHordeQuota()
       .then((q) => setHordeQuota(q))
       .catch(() => {});
-    void fetchAiHordeModels()
-      .then((res) => {
-        setHordeModels(res.models || []);
-        setHordeModelsLive(res.live);
-      })
-      .catch(() => {});
+    void refreshHordeModels(false);
     return () => {
       abortRef.current?.abort();
     };
@@ -210,15 +256,45 @@ export function StoryImageStudioPage() {
     abortRef.current?.abort();
   };
 
-  const handleGenerate = async (e?: React.FormEvent) => {
+  const handleGenerate = async (
+    e?: React.FormEvent,
+    overrideConfig?: AiHordeSuggestedConfig,
+  ) => {
     e?.preventDefault();
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt || !activeModel) return;
 
     setJobError(null);
+    setRecoveryInfo(null);
     setGenerating(true);
 
     if (isAiHorde) {
+      const selectedRes = ADVANCED_RESOLUTION_OPTIONS.find((o) => o.id === advancedResId);
+      const useAspect = overrideConfig?.aspectRatio ?? aspectRatio;
+      const useWidth = overrideConfig
+        ? overrideConfig.width
+        : selectedRes && selectedRes.width > 0
+          ? selectedRes.width
+          : FREE_ASPECT_SIZES[useAspect].width;
+      const useHeight = overrideConfig
+        ? overrideConfig.height
+        : selectedRes && selectedRes.height > 0
+          ? selectedRes.height
+          : FREE_ASPECT_SIZES[useAspect].height;
+      const useSteps = overrideConfig?.steps ?? steps;
+      const useSampler = overrideConfig?.samplerName ?? samplerName;
+      const useModel = overrideConfig?.model ?? hordeModel;
+      const useAllowDowngrade = overrideConfig?.allowDowngrade ?? allowDowngrade;
+
+      if (overrideConfig) {
+        setAspectRatio(overrideConfig.aspectRatio);
+        setAdvancedResId('free-default');
+        setSteps(overrideConfig.steps);
+        setSamplerName(overrideConfig.samplerName);
+        setHordeModel(overrideConfig.model);
+        setAllowDowngrade(overrideConfig.allowDowngrade);
+      }
+
       const controller = new AbortController();
       abortRef.current = controller;
       try {
@@ -226,10 +302,14 @@ export function StoryImageStudioPage() {
           prompt: cleanPrompt,
           negativePrompt: negativePrompt.trim() || undefined,
           style,
-          aspectRatio,
-          model: hordeModel,
-          steps,
+          aspectRatio: useAspect,
+          width: useWidth,
+          height: useHeight,
+          model: useModel,
+          steps: useSteps,
           cfgScale,
+          samplerName: useSampler,
+          allowDowngrade: useAllowDowngrade,
           seed: seed.trim() || undefined,
           signal: controller.signal,
           onProgress: (update) => {
@@ -241,7 +321,7 @@ export function StoryImageStudioPage() {
         setGallery((prev) => [
           {
             url: result.dataUrl,
-            meta: `AI Horde · ${result.model}${result.seed ? ` · seed ${result.seed}` : ''}`,
+            meta: `AI Horde · ${result.model} · ${useWidth}×${useHeight}${result.seed ? ` · seed ${result.seed}` : ''}`,
             promptUsed: cleanPrompt,
           },
           ...prev,
@@ -259,6 +339,33 @@ export function StoryImageStudioPage() {
             message: 'Generation cancelled.',
           });
           notify('Generation cancelled.', 'info');
+        } else if (err instanceof AiHordeClientError) {
+          const isUnavailable = err.code === 'NO_WORKERS';
+          const needsRecovery = Boolean(err.suggestedConfig);
+          setJobError(needsRecovery ? null : err.message);
+          if (needsRecovery && err.suggestedConfig) {
+            setRecoveryInfo({
+              code: err.code,
+              message: err.message,
+              requiredKudos: err.requiredKudos,
+              suggestedConfig: err.suggestedConfig,
+            });
+          }
+          setJobState({
+            phase: isUnavailable ? 'unavailable' : 'failed',
+            queuePosition: null,
+            waitTimeSec: null,
+            isPossible: !isUnavailable,
+            message: err.message,
+          });
+          notify(
+            isUnavailable
+              ? 'No active AI Horde workers match that selection.'
+              : err.code === 'INSUFFICIENT_KUDOS'
+                ? 'Request exceeded the free AI Horde budget. Use the lower-cost retry card.'
+                : err.message,
+            'error',
+          );
         } else {
           const msg = err instanceof Error ? err.message : 'AI Horde generation failed.';
           setJobError(msg);
@@ -418,13 +525,47 @@ export function StoryImageStudioPage() {
     );
   };
 
+  const handleSelectStockImage = async (payload: SelectedStockImagePayload) => {
+    const targetProjectId = activeProject?.id || 'general';
+    const metaLabel = `${payload.item.sourceName} · ${payload.item.photographer}`;
+    await saveMediaAsset({
+      id: `stock_${payload.item.provider}_${payload.item.externalId}_${Date.now()}`,
+      projectId: targetProjectId,
+      kind: 'image',
+      mimeType: payload.mimeType || 'image/jpeg',
+      name: `${payload.item.provider}-${payload.item.externalId}.jpg`,
+      dataUrl: payload.imageUrl,
+      createdAt: new Date().toISOString(),
+    });
+    setActiveImageUrl(payload.imageUrl);
+    setActiveAttribution(payload.attribution);
+    setImageLoadError(false);
+    resetEdits();
+    setGallery((prev) => [
+      {
+        url: payload.imageUrl,
+        meta: metaLabel,
+        promptUsed: payload.item.title,
+        attribution: payload.attribution,
+      },
+      ...prev.filter((g) => g.url !== payload.imageUrl),
+    ]);
+    setStudioTab('generate');
+    notify(
+      activeProject
+        ? `Added ${payload.item.sourceName} image to "${activeProject.title}" and Media Library.`
+        : `Added ${payload.item.sourceName} image to your Media Library.`,
+      'success',
+    );
+  };
+
   const statusTone =
     jobState.phase === 'failed'
       ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
       : jobState.phase === 'completed'
         ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-        : jobState.phase === 'cancelled'
-          ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+        : jobState.phase === 'cancelled' || jobState.phase === 'unavailable'
+          ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
           : 'border-indigo-500/25 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-800 dark:text-indigo-200';
 
   return (
@@ -435,12 +576,12 @@ export function StoryImageStudioPage() {
             <div>
               <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Image Creator</h1>
               <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-                Generate free illustrations with AI Horde or upload and adjust your own artwork.
+                Generate free illustrations with AI Horde, search Pixabay &amp; Unsplash, or upload your own artwork.
               </p>
             </div>
             <VideoStepSwitcher group="scenes" />
           </div>
-          {isAiHorde && hordeQuota && (
+          {studioTab === 'generate' && isAiHorde && hordeQuota && (
             <div className="text-xs text-slate-600 dark:text-slate-400 font-mono-num shrink-0">
               {hordeQuota.usingByok ? (
                 <span>AI Horde BYOK key active</span>
@@ -453,6 +594,52 @@ export function StoryImageStudioPage() {
           )}
         </div>
 
+        {/* Image Studio Mode Tabs: Generate vs Search */}
+        <div
+          role="tablist"
+          aria-label="Image Studio mode"
+          className="inline-flex rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-1 gap-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioTab === 'generate'}
+            onClick={() => setStudioTab('generate')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors ${
+              studioTab === 'generate'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Generate
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioTab === 'search'}
+            onClick={() => setStudioTab('search')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors ${
+              studioTab === 'search'
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            Search
+          </button>
+        </div>
+
+        {studioTab === 'search' ? (
+          <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5">
+            <StockImageSearchPanel
+              initialQuery={prompt.slice(0, 80)}
+              defaultAspect={aspectRatio === '1:1' || aspectRatio === '4:3' || aspectRatio === '16:9' || aspectRatio === '9:16' || aspectRatio === '3:4' ? aspectRatio : '16:9'}
+              selectLabel="Save to Studio"
+              onSelect={handleSelectStockImage}
+            />
+          </div>
+        ) : (
         <div className="grid lg:grid-cols-12 gap-6 items-start">
           {/* Primary Simple Controls */}
           <div className="lg:col-span-5 space-y-4">
@@ -504,11 +691,25 @@ export function StoryImageStudioPage() {
                     className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100"
                   >
                     {ASPECT_OPTIONS.map((ar) => (
-                      <option key={ar}>{ar}</option>
+                      <option key={ar} value={ar}>
+                        {isAiHorde ? FREE_ASPECT_SIZES[ar].label : ar}
+                      </option>
                     ))}
                   </select>
                 </div>
               </div>
+
+              {isAiHorde && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                  Free preset:{' '}
+                  {(() => {
+                    const sel = ADVANCED_RESOLUTION_OPTIONS.find((o) => o.id === advancedResId);
+                    const w = sel && sel.width > 0 ? sel.width : FREE_ASPECT_SIZES[aspectRatio].width;
+                    const h = sel && sel.height > 0 ? sel.height : FREE_ASPECT_SIZES[aspectRatio].height;
+                    return `${w}×${h}px · ${steps} steps · ${samplerName} · 1 image`;
+                  })()}
+                </p>
+              )}
 
               {/* Action Buttons */}
               <div className="flex items-center gap-2 pt-1">
@@ -546,11 +747,24 @@ export function StoryImageStudioPage() {
                 </p>
               )}
 
+              {/* Recovery Card for insufficient kudos / unavailable workers */}
+              {recoveryInfo && (
+                <AiHordeRecoveryCard
+                  message={recoveryInfo.message}
+                  code={recoveryInfo.code}
+                  requiredKudos={recoveryInfo.requiredKudos}
+                  suggestedConfig={recoveryInfo.suggestedConfig || AI_HORDE_FREE_RETRY_PRESET}
+                  retrying={generating}
+                  onRetryPreset={(cfg) => void handleGenerate(undefined, cfg)}
+                  onDismiss={() => setRecoveryInfo(null)}
+                />
+              )}
+
               {/* Live Job Status Banner */}
-              {jobState.phase !== 'idle' && (
+              {jobState.phase !== 'idle' && !recoveryInfo && (
                 <div className={`rounded-lg border px-3 py-2.5 text-xs space-y-1 ${statusTone}`} role="status">
                   <div className="flex items-center justify-between gap-2 font-medium">
-                    <span className="capitalize">{jobState.phase}</span>
+                    <span>{formatHordePhaseLabel(jobState.phase)}</span>
                     {jobState.waitTimeSec !== null && jobState.waitTimeSec > 0 && (
                       <span className="font-mono-num">Est. ~{jobState.waitTimeSec}s</span>
                     )}
@@ -570,7 +784,7 @@ export function StoryImageStudioPage() {
                         onClick={() => setShowAdvanced(true)}
                         className="underline"
                       >
-                        Switch provider
+                        Adjust settings
                       </button>
                     </div>
                   )}
@@ -622,21 +836,68 @@ export function StoryImageStudioPage() {
                     {isAiHorde ? (
                       <>
                         <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                              Active AI Horde Models{' '}
+                              {hordeModelsLive ? `(${hordeTotalWorkers} workers online)` : '(unavailable)'}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => void refreshHordeModels(true)}
+                              disabled={hordeModelsLoading}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${hordeModelsLoading ? 'animate-spin' : ''}`} />
+                              Refresh
+                            </button>
+                          </div>
+                          {hordeModels.length === 0 && !hordeModelsLoading ? (
+                            <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                              Live AI Horde worker list is currently unavailable. Click Refresh or use Auto mode once workers are reachable.
+                            </p>
+                          ) : (
+                            <select
+                              value={hordeModel}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setHordeModel(next);
+                                const info = hordeModels.find((m) => m.name === next);
+                                if (info?.recommendedSampler) {
+                                  setSamplerName(info.recommendedSampler);
+                                }
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            >
+                              <option value="auto">Auto (fastest active worker)</option>
+                              {hordeModels.map((m) => (
+                                <option key={m.name} value={m.name}>
+                                  {m.name} ({m.count} active · ~{m.eta}s)
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        <div>
                           <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            AI Horde Model {hordeModelsLive ? '(live workers)' : '(cached)'}
+                            Optional Resolution Override
                           </label>
                           <select
-                            value={hordeModel}
-                            onChange={(e) => setHordeModel(e.target.value)}
+                            value={advancedResId}
+                            onChange={(e) => setAdvancedResId(e.target.value)}
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
                           >
-                            <option value="auto">Auto (fastest available worker)</option>
-                            {hordeModels.map((m) => (
-                              <option key={m.name} value={m.name}>
-                                {m.name} ({m.count} workers · ~{m.eta}s)
+                            {ADVANCED_RESOLUTION_OPTIONS.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
                               </option>
                             ))}
                           </select>
+                          {ADVANCED_RESOLUTION_OPTIONS.find((o) => o.id === advancedResId)?.requiresHigherBudget && (
+                            <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                              Resolutions above 576×576 may be downgraded automatically or require an AI Horde account key with kudos during peak demand.
+                            </p>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-2 gap-3 text-xs">
@@ -665,20 +926,50 @@ export function StoryImageStudioPage() {
                           </div>
                         </div>
 
-                        <div>
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Seed (optional)
-                          </label>
-                          <input
-                            value={seed}
-                            onChange={(e) => setSeed(e.target.value)}
-                            placeholder="Leave blank for random"
-                            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] font-mono-num"
-                          />
+                        <div className="grid grid-cols-2 gap-3 text-xs">
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              Sampler
+                            </label>
+                            <select
+                              value={samplerName}
+                              onChange={(e) => setSamplerName(e.target.value)}
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            >
+                              <option value="k_euler">k_euler (fast, free-friendly)</option>
+                              <option value="k_euler_a">k_euler_a (illustrative, free-friendly)</option>
+                              <option value="k_lms">k_lms (first-order)</option>
+                              <option value="DDIM">DDIM (first-order)</option>
+                              <option value="k_dpmpp_2m">k_dpmpp_2m (heavier)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              Seed (optional)
+                            </label>
+                            <input
+                              value={seed}
+                              onChange={(e) => setSeed(e.target.value)}
+                              placeholder="Random"
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] font-mono-num"
+                            />
+                          </div>
                         </div>
 
+                        <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={allowDowngrade}
+                            onChange={(e) => setAllowDowngrade(e.target.checked)}
+                            className="mt-0.5 accent-indigo-600"
+                          />
+                          <span>
+                            Allow automatic downgrade (recommended) so AI Horde adjusts size or steps instead of rejecting peak-demand free requests.
+                          </span>
+                        </label>
+
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          AI Horde uses volunteer community GPUs. Wait times vary with worker demand and are not guaranteed. Character consistency is prompt-guided (best effort).
+                          AI Horde uses volunteer community GPUs. Wait times vary with demand and offline models are hidden automatically.
                         </p>
                       </>
                     ) : (
@@ -916,6 +1207,7 @@ export function StoryImageStudioPage() {
                       type="button"
                       onClick={() => {
                         setActiveImageUrl(item.url);
+                        setActiveAttribution(item.attribution || null);
                         if (item.promptUsed) setPrompt(item.promptUsed);
                         resetEdits();
                       }}
@@ -935,10 +1227,19 @@ export function StoryImageStudioPage() {
                     </button>
                   ))}
                 </div>
+                {activeAttribution && (
+                  <div className="pt-1">
+                    <StockImageAttributionBadge
+                      attribution={activeAttribution}
+                      onRefreshSearch={() => setStudioTab('search')}
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
+        )}
       </div>
 
       {pendingUploadFile && (

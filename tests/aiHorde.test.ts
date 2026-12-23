@@ -1,21 +1,35 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AI_HORDE_ANONYMOUS_KEY,
+  AI_HORDE_FREE_PRESET,
+  AiHordeError,
+  FREE_DEFAULT_SAMPLER,
+  FREE_DEFAULT_STEPS,
+  FREE_PIXEL_BUDGET,
   cancelAiHordeJob,
   checkAiHordeJob,
+  extractRequiredKudos,
   getAiHordeDailyLimit,
   getAiHordeJobStatus,
+  getAiHordeModels,
   getAiHordeQuota,
+  getRecommendedSamplerForModel,
   isAllowedExternalHttpsUrl,
   isAllowedHordeImageUrl,
+  isRequestWithinFreeBudget,
   mapAspectRatioToHordeSize,
   resetAiHordeStateForTests,
   sanitizeHordeDimension,
   sanitizeHordeJobId,
+  selectAutoModelsFromActive,
   setAiHordeDailyLimit,
   submitAiHordeJob,
 } from '../server/aiHorde';
-import { buildConsistentScenePrompt, isSafeUserImageUrl } from '../src/lib/aiHordeClient';
+import {
+  FREE_ASPECT_SIZES,
+  buildConsistentScenePrompt,
+  isSafeUserImageUrl,
+} from '../src/lib/aiHordeClient';
 import { deleteAllVaultKeysForUser, saveVaultKey, testVaultKey } from '../server/keyVault';
 
 function jsonResponse(body: unknown, status = 200) {
@@ -26,12 +40,38 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 describe('AI Horde helpers & URL security', () => {
-  it('maps supported aspect ratios to 64px-aligned dimensions', () => {
-    expect(mapAspectRatioToHordeSize('16:9')).toEqual({ width: 768, height: 448 });
-    expect(mapAspectRatioToHordeSize('9:16')).toEqual({ width: 448, height: 768 });
-    expect(mapAspectRatioToHordeSize('4:3')).toEqual({ width: 640, height: 512 });
-    expect(mapAspectRatioToHordeSize('3:4')).toEqual({ width: 512, height: 640 });
-    expect(mapAspectRatioToHordeSize('1:1')).toEqual({ width: 512, height: 512 });
+  it('maps supported aspect ratios strictly within the free 576x576 pixel budget', () => {
+    const expected: Record<string, { width: number; height: number }> = {
+      '1:1': { width: 512, height: 512 },
+      '16:9': { width: 576, height: 320 },
+      '9:16': { width: 320, height: 576 },
+      '4:3': { width: 512, height: 384 },
+      '3:4': { width: 384, height: 512 },
+    };
+    for (const [ratio, dims] of Object.entries(expected)) {
+      const mapped = mapAspectRatioToHordeSize(ratio);
+      expect(mapped).toEqual(dims);
+      expect(mapped.width % 64).toBe(0);
+      expect(mapped.height % 64).toBe(0);
+      expect(mapped.width * mapped.height).toBeLessThanOrEqual(FREE_PIXEL_BUDGET);
+      expect(FREE_ASPECT_SIZES[ratio as keyof typeof FREE_ASPECT_SIZES].width).toBe(dims.width);
+      expect(FREE_ASPECT_SIZES[ratio as keyof typeof FREE_ASPECT_SIZES].height).toBe(dims.height);
+    }
+    expect(isRequestWithinFreeBudget(512, 512, 20, 'k_euler')).toBe(true);
+    expect(isRequestWithinFreeBudget(768, 448, 24, 'k_euler')).toBe(false);
+    expect(isRequestWithinFreeBudget(512, 512, 20, 'k_dpmpp_2m')).toBe(false);
+  });
+
+  it('extracts required kudos and recommends compatible first-order samplers', () => {
+    expect(
+      extractRequiredKudos(
+        'Due to heavy demand... This request requires 8.96 kudos to fulfil.',
+      ),
+    ).toBe(8.96);
+    expect(extractRequiredKudos('Rate limited')).toBeUndefined();
+    expect(getRecommendedSamplerForModel('MeinaMix')).toBe('k_euler_a');
+    expect(getRecommendedSamplerForModel('AbsoluteReality')).toBe('k_euler');
+    expect(getRecommendedSamplerForModel()).toBe(FREE_DEFAULT_SAMPLER);
   });
 
   it('rounds and clamps arbitrary dimensions safely', () => {
@@ -92,7 +132,7 @@ describe('AI Horde helpers & URL security', () => {
   });
 });
 
-describe('AI Horde job lifecycle, quota & ownership enforcement', () => {
+describe('AI Horde job lifecycle, free defaults, quota & error recovery', () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -106,6 +146,115 @@ describe('AI Horde job lifecycle, quota & ownership enforcement', () => {
     deleteAllVaultKeysForUser('user-a');
     deleteAllVaultKeysForUser('user-b');
     vi.restoreAllMocks();
+  });
+
+  it('sends free-tier payload defaults (512x512, 20 steps, n=1, k_euler, allow_downgrade=true)', async () => {
+    const jobId = '11111111-2222-3333-4444-555555555555';
+    let capturedBody: Record<string, unknown> = {};
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/generate/async')) {
+        capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return jsonResponse({ id: jobId, kudos: 4 }, 202);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const submit = await submitAiHordeJob('user-a', {
+      prompt: 'A quiet harbor at sunrise',
+    });
+
+    expect(submit.width).toBe(512);
+    expect(submit.height).toBe(512);
+    expect(submit.steps).toBe(FREE_DEFAULT_STEPS);
+    expect(submit.samplerName).toBe(FREE_DEFAULT_SAMPLER);
+    expect(submit.allowDowngrade).toBe(true);
+
+    expect(capturedBody.allow_downgrade).toBe(true);
+    expect(capturedBody.nsfw).toBe(false);
+    const params = capturedBody.params as Record<string, unknown>;
+    expect(params.width).toBe(512);
+    expect(params.height).toBe(512);
+    expect(params.steps).toBe(20);
+    expect(params.n).toBe(1);
+    expect(params.sampler_name).toBe('k_euler');
+    expect(params.hires_fix).toBeUndefined();
+    expect(params.karras).toBeUndefined();
+  });
+
+  it('filters strictly to active SFW image workers and never fabricates offline models', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      jsonResponse([
+        { name: 'ActiveSD', type: 'image', count: 3, queued: 100, eta: 25, performance: 100 },
+        { name: 'OfflineModel', type: 'image', count: 0, queued: 0, eta: 0, performance: 50 },
+        { name: 'NSFW Model', type: 'image', count: 5, queued: 0, eta: 10, performance: 200 },
+        { name: 'TextModel', type: 'text', count: 2, queued: 0, eta: 5, performance: 50 },
+        { name: 'AlbedoBase XL (SDXL)', type: 'image', count: 4, queued: 500, eta: 300, performance: 100 },
+      ]),
+    ) as typeof fetch;
+
+    const res = await getAiHordeModels(true);
+    expect(res.live).toBe(true);
+    expect(res.models.map((m) => m.name)).toEqual(['AlbedoBase XL (SDXL)', 'ActiveSD']);
+    expect(res.totalWorkers).toBe(7);
+    expect(selectAutoModelsFromActive(res.models)).toEqual(['ActiveSD']);
+
+    // Requesting an offline model must fail immediately with NO_WORKERS (never submitted upstream)
+    await expect(
+      submitAiHordeJob('user-a', { prompt: 'Test offline model', model: 'OfflineModel' }),
+    ).rejects.toMatchObject({
+      code: 'NO_WORKERS',
+      httpStatus: 422,
+    });
+
+    // When upstream fails completely with no prior cache, return empty list & live=false
+    resetAiHordeStateForTests();
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('Network down');
+    }) as typeof fetch;
+    const offline = await getAiHordeModels(true);
+    expect(offline.live).toBe(false);
+    expect(offline.models).toEqual([]);
+    expect(offline.totalWorkers).toBe(0);
+  });
+
+  it('parses KudosUpfront errors into structured INSUFFICIENT_KUDOS with free retry preset', async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      fetchCalls += 1;
+      if (String(input).endsWith('/generate/async')) {
+        return jsonResponse(
+          {
+            message:
+              'Due to heavy demand, for requests over 576x576 or over the applicable first-order-equivalent sampler work budget the client needs to already have the required kudos. This request requires 8.96 kudos to fulfil.',
+            rc: 'KudosUpfront',
+          },
+          403,
+        );
+      }
+      throw new Error(`Unexpected URL: ${input}`);
+    }) as typeof fetch;
+
+    try {
+      await submitAiHordeJob('user-a', {
+        prompt: 'A glowing lighthouse',
+        width: 768,
+        height: 448,
+        steps: 24,
+        allowDowngrade: false,
+      });
+      throw new Error('Expected AiHordeError to be thrown');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AiHordeError);
+      const hErr = err as AiHordeError;
+      expect(hErr.code).toBe('INSUFFICIENT_KUDOS');
+      expect(hErr.httpStatus).toBe(422);
+      expect(hErr.requiredKudos).toBe(8.96);
+      expect(hErr.suggestedConfig).toEqual(AI_HORDE_FREE_PRESET);
+    }
+    // Must NEVER silently retry rejected requests
+    expect(fetchCalls).toBe(1);
   });
 
   it('submits using anonymous key and charges daily quota once only on valid completion', async () => {
@@ -166,6 +315,8 @@ describe('AI Horde job lifecycle, quota & ownership enforcement', () => {
 
     expect(submit.id).toBe(jobId);
     expect(submit.usesAnonymous).toBe(true);
+    expect(submit.width).toBe(576);
+    expect(submit.height).toBe(320);
     expect(capturedApiKey).toBe(AI_HORDE_ANONYMOUS_KEY);
     expect(capturedAgent).toContain('StoryFrameAI:');
     // Submitting alone must not consume quota before completion
@@ -269,7 +420,7 @@ describe('AI Horde job lifecycle, quota & ownership enforcement', () => {
     // Second anonymous call must fail explicitly instead of silently falling back to paid provider
     await expect(
       submitAiHordeJob('user-a', { prompt: 'Second free image over limit' }),
-    ).rejects.toThrow(/daily free/i);
+    ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED', httpStatus: 429 });
 
     // Saving and verifying a user BYOK AI Horde key bypasses anonymous quota limit
     saveVaultKey('user-a', 'aihorde', 'my-personal-horde-key-123456');

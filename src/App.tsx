@@ -47,6 +47,7 @@ import {
   TemplatesPage,
 } from './pages/studio/WorkspacePages';
 import { AdminPanelPage } from './pages/studio/AdminPanelPage';
+import { AdminStockProvidersPage } from './pages/studio/AdminStockProvidersPage';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, authReady } = useAuth();
@@ -136,6 +137,7 @@ export default function App() {
                   <Route path="/app/profile" element={<RequireAuth><AccountProfilePage /></RequireAuth>} />
                   <Route path="/app/help" element={<RequireAuth><HelpFeedbackPage /></RequireAuth>} />
                   <Route path="/app/admin" element={<RequireAdmin><AdminPanelPage /></RequireAdmin>} />
+                  <Route path="/app/admin/stock-providers" element={<RequireAdmin><AdminStockProvidersPage /></RequireAdmin>} />
 
                   {/* 404 Not Found */}
                   <Route path="*" element={<NotFoundPage />} />

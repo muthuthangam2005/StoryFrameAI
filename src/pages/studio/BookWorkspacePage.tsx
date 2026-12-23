@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -19,10 +20,25 @@ import {
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
 import { ImageCropAdjustModal } from '../../components/ImageCropAdjustModal';
+import { AiHordeRecoveryCard, formatHordePhaseLabel } from '../../components/AiHordeRecoveryCard';
+import {
+  StockImageSearchPanel,
+  type SelectedStockImagePayload,
+} from '../../components/StockImageSearchPanel';
+import { StockImageAttributionBadge } from '../../components/StockImageAttributionBadge';
+import { extractVisualSearchQuery } from '../../lib/stockImageClient';
 import { useProjects } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { apiRequest } from '../../lib/apiClient';
-import { generateImageWithAiHorde, type AiHordeProgressUpdate } from '../../lib/aiHordeClient';
+import {
+  AI_HORDE_FREE_RETRY_PRESET,
+  AiHordeClientError,
+  FREE_DEFAULT_SAMPLER,
+  FREE_DEFAULT_STEPS,
+  generateImageWithAiHorde,
+  type AiHordeProgressUpdate,
+  type AiHordeSuggestedConfig,
+} from '../../lib/aiHordeClient';
 import { exportIllustratedBookDocx, exportIllustratedBookPdf } from '../../lib/bookExporters';
 import { extractDocumentContent } from '../../lib/documentExtractor';
 import { listMediaForProject, saveMediaAsset } from '../../lib/mediaDb';
@@ -70,12 +86,21 @@ export function BookWorkspacePage() {
 
   // Page artwork generation state (AI Horde free default)
   const [artProgress, setArtProgress] = useState<AiHordeProgressUpdate | null>(null);
+  const [artRecovery, setArtRecovery] = useState<{
+    pageId: string;
+    message: string;
+    code?: string;
+    requiredKudos?: number;
+    suggestedConfig: AiHordeSuggestedConfig;
+  } | null>(null);
   const [generatingArtPageId, setGeneratingArtPageId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // Image upload/crop modal state
   const [cropFile, setCropFile] = useState<File | null>(null);
   const [cropTargetPageId, setCropTargetPageId] = useState<string | null>(null);
+  const [stockPickerPageId, setStockPickerPageId] = useState<string | null>(null);
+  const [stockQueryVariant, setStockQueryVariant] = useState(0);
 
   // Preview & export state
   const [spreadMode, setSpreadMode] = useState(false);
@@ -325,7 +350,10 @@ export function BookWorkspacePage() {
     setSelectedPageIdx(Math.max(0, idx - 1));
   };
 
-  const handleGeneratePageArt = async (page: ComicPage) => {
+  const handleGeneratePageArt = async (
+    page: ComicPage,
+    overrideConfig?: AiHordeSuggestedConfig,
+  ) => {
     if (!project) return;
     const prompt = (page.imagePrompt || page.title || page.bodyText || project.title).trim().slice(0, 350);
     if (!prompt) {
@@ -335,6 +363,7 @@ export function BookWorkspacePage() {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    setArtRecovery(null);
     setGeneratingArtPageId(page.id);
     setArtProgress({
       phase: 'submitting',
@@ -344,10 +373,16 @@ export function BookWorkspacePage() {
       message: 'Sending artwork request to AI Horde...',
     });
     try {
+      const defaultAspect = page.bookLayout === 'split' ? '3:4' : '4:3';
       const res = await generateImageWithAiHorde({
         prompt: `${prompt}, ${project.style || 'children book illustration'} style, clean detailed illustration`,
         style: project.style || 'Editorial',
-        aspectRatio: page.bookLayout === 'split' ? '3:4' : '4:3',
+        aspectRatio: overrideConfig?.aspectRatio || defaultAspect,
+        ...(overrideConfig ? { width: overrideConfig.width, height: overrideConfig.height } : {}),
+        model: overrideConfig?.model || 'auto',
+        steps: overrideConfig?.steps ?? FREE_DEFAULT_STEPS,
+        samplerName: overrideConfig?.samplerName ?? FREE_DEFAULT_SAMPLER,
+        allowDowngrade: overrideConfig?.allowDowngrade ?? true,
         signal: ctrl.signal,
         onProgress: (p) => setArtProgress(p),
       });
@@ -363,18 +398,60 @@ export function BookWorkspacePage() {
       });
       setMediaMap((prev) => new Map(prev).set(assetId, res.dataUrl));
       updatePages((curr) =>
-        curr.map((p) => (p.id === page.id ? { ...p, mediaAssetId: assetId } : p)),
+        curr.map((p) =>
+          p.id === page.id ? { ...p, mediaAssetId: assetId, imageAttribution: undefined } : p,
+        ),
       );
+      setArtProgress({
+        phase: 'completed',
+        queuePosition: 0,
+        waitTimeSec: 0,
+        isPossible: true,
+        message: `Completed (${res.model})`,
+      });
       notify(`Artwork generated for ${page.title || `Page ${page.pageNumber}`}.`, 'success');
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
+        setArtProgress({
+          phase: 'cancelled',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: true,
+          message: 'Artwork generation cancelled.',
+        });
         notify('Artwork generation cancelled.', 'info');
+      } else if (err instanceof AiHordeClientError) {
+        const isUnavailable = err.code === 'NO_WORKERS';
+        if (err.suggestedConfig) {
+          setArtRecovery({
+            pageId: page.id,
+            message: err.message,
+            code: err.code,
+            requiredKudos: err.requiredKudos,
+            suggestedConfig: err.suggestedConfig,
+          });
+        }
+        setArtProgress({
+          phase: isUnavailable ? 'unavailable' : 'failed',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: !isUnavailable,
+          message: err.message,
+        });
+        notify(err.message, 'error');
       } else {
-        notify(err instanceof Error ? err.message : 'Artwork generation failed.', 'error');
+        const msg = err instanceof Error ? err.message : 'Artwork generation failed.';
+        setArtProgress({
+          phase: 'failed',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: true,
+          message: msg,
+        });
+        notify(msg, 'error');
       }
     } finally {
       setGeneratingArtPageId(null);
-      setArtProgress(null);
     }
   };
 
@@ -411,7 +488,9 @@ export function BookWorkspacePage() {
     });
     setMediaMap((prev) => new Map(prev).set(assetId, dataUrl));
     updatePages((curr) =>
-      curr.map((p) => (p.id === cropTargetPageId ? { ...p, mediaAssetId: assetId } : p)),
+      curr.map((p) =>
+        p.id === cropTargetPageId ? { ...p, mediaAssetId: assetId, imageAttribution: undefined } : p,
+      ),
     );
     setCropFile(null);
     setCropTargetPageId(null);
@@ -990,6 +1069,17 @@ export function BookWorkspacePage() {
                                 <X className="w-3 h-3" /> Cancel
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStockQueryVariant(0);
+                                setStockPickerPageId(activePage.id);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                            >
+                              <Search className="w-3.5 h-3.5 text-indigo-500" />
+                              Search Stock
+                            </button>
                             <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232] cursor-pointer">
                               <Upload className="w-3.5 h-3.5" />
                               Upload & Crop
@@ -1019,11 +1109,48 @@ export function BookWorkspacePage() {
                               </button>
                             )}
                           </div>
-                          {generatingArtPageId === activePage.id && artProgress && (
-                            <p className="text-[11px] text-indigo-600 dark:text-indigo-400">
-                              {artProgress.message}
-                            </p>
+                          {activePage.imageAttribution &&
+                            activePage.mediaAssetId &&
+                            mediaMap.get(activePage.mediaAssetId) && (
+                              <StockImageAttributionBadge
+                                attribution={activePage.imageAttribution}
+                                compact
+                                onRefreshSearch={() => {
+                                  setStockQueryVariant(0);
+                                  setStockPickerPageId(activePage.id);
+                                }}
+                              />
+                            )}
+                          {artRecovery && artRecovery.pageId === activePage.id && (
+                            <AiHordeRecoveryCard
+                              compact
+                              message={artRecovery.message}
+                              code={artRecovery.code}
+                              requiredKudos={artRecovery.requiredKudos}
+                              suggestedConfig={artRecovery.suggestedConfig || AI_HORDE_FREE_RETRY_PRESET}
+                              retrying={generatingArtPageId === activePage.id}
+                              onRetryPreset={(cfg) => void handleGeneratePageArt(activePage, cfg)}
+                              onDismiss={() => setArtRecovery(null)}
+                            />
                           )}
+                          {artProgress &&
+                            artProgress.phase !== 'idle' &&
+                            !(artRecovery && artRecovery.pageId === activePage.id) && (
+                              <p
+                                className={`text-[11px] ${
+                                  artProgress.phase === 'failed'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : artProgress.phase === 'unavailable' || artProgress.phase === 'cancelled'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : artProgress.phase === 'completed'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-indigo-600 dark:text-indigo-400'
+                                }`}
+                              >
+                                <span className="font-semibold">{formatHordePhaseLabel(artProgress.phase)}:</span>{' '}
+                                {artProgress.message}
+                              </p>
+                            )}
                         </div>
                       </div>
                     )}
@@ -1180,6 +1307,100 @@ export function BookWorkspacePage() {
           }}
         />
       )}
+
+      {stockPickerPageId && project && (() => {
+        const targetPage = pages.find((p) => p.id === stockPickerPageId);
+        if (!targetPage) return null;
+        const suggestedQuery = extractVisualSearchQuery(
+          {
+            title: targetPage.title || project.title,
+            imagePrompt: targetPage.imagePrompt || '',
+            description: targetPage.bodyText || targetPage.caption || '',
+          },
+          stockQueryVariant,
+        );
+        const handleSelectForPage = async (payload: SelectedStockImagePayload) => {
+          const assetId = `book_stock_${project.id}_${Date.now()}`;
+          await saveMediaAsset({
+            id: assetId,
+            projectId: project.id,
+            kind: 'image',
+            mimeType: payload.mimeType || 'image/jpeg',
+            name: `${payload.item.provider}-${payload.item.externalId}.jpg`,
+            dataUrl: payload.imageUrl,
+            createdAt: new Date().toISOString(),
+          });
+          setMediaMap((prev) => new Map(prev).set(assetId, payload.imageUrl));
+          updatePages((curr) =>
+            curr.map((p) =>
+              p.id === targetPage.id
+                ? { ...p, mediaAssetId: assetId, imageAttribution: payload.attribution }
+                : p,
+            ),
+          );
+          setStockPickerPageId(null);
+          notify(
+            `Applied ${payload.item.sourceName} image to Page ${targetPage.pageNumber}.`,
+            'success',
+          );
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search stock image for book page"
+            onClick={() => setStockPickerPageId(null)}
+          >
+            <div
+              className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-[#242B3D]">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                    Search Stock Image · Page {targetPage.pageNumber}: {targetPage.title || 'Untitled'}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Review results and click Use for Page to confirm insertion with attribution.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStockPickerPageId(null)}
+                  aria-label="Close stock image picker"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 overflow-y-auto">
+                <StockImageSearchPanel
+                  compact
+                  autoSearchOnMount
+                  initialQuery={suggestedQuery}
+                  defaultOrientation={targetPage.bookLayout === 'split' ? 'portrait' : 'landscape'}
+                  defaultAspect={targetPage.bookLayout === 'split' ? '3:4' : '4:3'}
+                  selectLabel="Use for Page"
+                  onRegenerateQuery={() => {
+                    const nextVariant = stockQueryVariant + 1;
+                    setStockQueryVariant(nextVariant);
+                    return extractVisualSearchQuery(
+                      {
+                        title: targetPage.title || project.title,
+                        imagePrompt: targetPage.imagePrompt || '',
+                        description: targetPage.bodyText || targetPage.caption || '',
+                      },
+                      nextVariant,
+                    );
+                  }}
+                  onSelect={handleSelectForPage}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </StudioLayout>
   );
 }

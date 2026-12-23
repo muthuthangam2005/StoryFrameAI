@@ -12,6 +12,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Search,
   Shuffle,
   Sparkles,
   Square,
@@ -24,6 +25,7 @@ import {
 import { StudioLayout } from '../../components/StudioLayout';
 import { VideoStepSwitcher } from '../../components/VideoStepSwitcher';
 import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
+import { AiHordeRecoveryCard, formatHordePhaseLabel } from '../../components/AiHordeRecoveryCard';
 import {
   ImageCropAdjustModal,
   validateImageUploadFile,
@@ -34,12 +36,23 @@ import { useToast } from '../../context/ToastContext';
 import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/useProviderData';
 import { apiRequest } from '../../lib/apiClient';
 import {
+  AI_HORDE_FREE_RETRY_PRESET,
+  AiHordeClientError,
+  FREE_DEFAULT_SAMPLER,
+  FREE_DEFAULT_STEPS,
   buildConsistentScenePrompt,
   fetchAiHordeQuota,
   generateImageWithAiHorde,
   type AiHordeJobPhase,
   type AiHordeQuotaInfo,
+  type AiHordeSuggestedConfig,
 } from '../../lib/aiHordeClient';
+import {
+  StockImageSearchPanel,
+  type SelectedStockImagePayload,
+} from '../../components/StockImageSearchPanel';
+import { StockImageAttributionBadge } from '../../components/StockImageAttributionBadge';
+import { extractVisualSearchQuery } from '../../lib/stockImageClient';
 import { listMediaForProject, saveMediaAsset, type StoredMediaAsset } from '../../lib/mediaDb';
 import { getIncludedScenes, isSceneIncluded, renumberScenes, shuffleScenes } from '../../lib/videoPipeline';
 import type { CharacterItem, QuotaSnapshot, SceneItem } from '../../types/storyframe';
@@ -53,9 +66,13 @@ interface SceneJobStatus {
   phase: AiHordeJobPhase;
   message?: string;
   waitTimeSec?: number | null;
+  code?: string;
+  requiredKudos?: number;
+  suggestedConfig?: AiHordeSuggestedConfig;
 }
 
-const MAX_CONCURRENT_JOBS = 2;
+// Respect AI Horde's anonymous submission rate limit (max 2 requests / sec)
+const MAX_CONCURRENT_JOBS = 1;
 
 export function StoryboardStudioPage() {
   const { activeProject, updateActiveProject, createEmptyProject } = useProjects();
@@ -86,6 +103,8 @@ export function StoryboardStudioPage() {
   const [preShuffleOrder, setPreShuffleOrder] = useState<string[] | null>(null);
   const [cropQueue, setCropQueue] = useState<PendingCropItem[]>([]);
   const [cropQueueTotal, setCropQueueTotal] = useState(0);
+  const [stockPickerSceneId, setStockPickerSceneId] = useState<string | null>(null);
+  const [stockQueryVariant, setStockQueryVariant] = useState(0);
 
   const imageModels = models.filter((m) => m.task === 'image');
   const parsedModel = parseModelKey(selectedImageModelKey);
@@ -342,7 +361,11 @@ export function StoryboardStudioPage() {
     advanceCropQueue();
   };
 
-  const generateSingleSceneArt = async (scene: SceneItem, silent = false): Promise<boolean> => {
+  const generateSingleSceneArt = async (
+    scene: SceneItem,
+    silent = false,
+    overrideConfig?: AiHordeSuggestedConfig,
+  ): Promise<boolean> => {
     const basePrompt =
       scene.imagePrompt?.trim() ||
       scene.description?.trim() ||
@@ -367,8 +390,12 @@ export function StoryboardStudioPage() {
         const result = await generateImageWithAiHorde({
           prompt: fullPrompt,
           style: activeProject.style || 'Editorial Illustration',
-          aspectRatio: '16:9',
-          model: parsedModel.modelId || 'auto',
+          aspectRatio: overrideConfig?.aspectRatio || '16:9',
+          ...(overrideConfig ? { width: overrideConfig.width, height: overrideConfig.height } : {}),
+          model: overrideConfig?.model || parsedModel.modelId || 'auto',
+          steps: overrideConfig?.steps ?? FREE_DEFAULT_STEPS,
+          samplerName: overrideConfig?.samplerName ?? FREE_DEFAULT_SAMPLER,
+          allowDowngrade: overrideConfig?.allowDowngrade ?? true,
           signal: controller.signal,
           onProgress: (upd) => {
             if (upd.quota) setHordeQuota(upd.quota);
@@ -392,12 +419,24 @@ export function StoryboardStudioPage() {
         });
         setMediaMap((prev) => ({ ...prev, [assetId]: result.dataUrl }));
         updateScene(scene.id, { mediaAssetId: assetId });
-        setSceneJob(scene.id, { phase: 'completed', message: `Saved (${result.model})` });
+        setSceneJob(scene.id, { phase: 'completed', message: `Completed (${result.model})` });
         if (!silent) notify(`Generated art for Scene ${scene.sceneNumber}.`, 'success');
         return true;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           setSceneJob(scene.id, { phase: 'cancelled', message: 'Cancelled' });
+          return false;
+        }
+        if (err instanceof AiHordeClientError) {
+          const isUnavailable = err.code === 'NO_WORKERS';
+          setSceneJob(scene.id, {
+            phase: isUnavailable ? 'unavailable' : 'failed',
+            message: err.message,
+            code: err.code,
+            requiredKudos: err.requiredKudos,
+            suggestedConfig: err.suggestedConfig,
+          });
+          if (!silent) notify(`Scene ${scene.sceneNumber}: ${err.message}`, 'error');
           return false;
         }
         const msg = err instanceof Error ? err.message : 'Generation failed.';
@@ -857,7 +896,8 @@ export function StoryboardStudioPage() {
                       {isBusy && (
                         <div className="absolute inset-0 bg-slate-950/65 flex flex-col items-center justify-center px-3 text-center text-white text-xs gap-1.5">
                           <Loader2 className="w-5 h-5 animate-spin" />
-                          <span>{job?.message || 'Generating...'}</span>
+                          <span className="font-semibold">{job ? formatHordePhaseLabel(job.phase) : 'Working'}</span>
+                          <span className="opacity-90">{job?.message || 'Generating...'}</span>
                           {typeof job?.waitTimeSec === 'number' && job.waitTimeSec > 0 && (
                             <span className="font-mono-num text-[11px] opacity-80">
                               Est. ~{job.waitTimeSec}s
@@ -872,9 +912,20 @@ export function StoryboardStudioPage() {
                       )}
                     </div>
 
-                    {job && !isBusy && (job.phase === 'failed' || job.phase === 'cancelled') && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400 leading-snug">
-                        {job.message}
+                    {job && !isBusy && job.suggestedConfig && (job.phase === 'failed' || job.phase === 'unavailable') && (
+                      <AiHordeRecoveryCard
+                        compact
+                        message={job.message || 'Generation could not complete.'}
+                        code={job.code}
+                        requiredKudos={job.requiredKudos}
+                        suggestedConfig={job.suggestedConfig || AI_HORDE_FREE_RETRY_PRESET}
+                        onRetryPreset={(cfg) => void generateSingleSceneArt(scene, false, cfg)}
+                      />
+                    )}
+
+                    {job && !isBusy && !job.suggestedConfig && (job.phase === 'failed' || job.phase === 'cancelled' || job.phase === 'unavailable') && (
+                      <p className={`text-[11px] leading-snug ${job.phase === 'unavailable' ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                        {formatHordePhaseLabel(job.phase)}: {job.message}
                       </p>
                     )}
 
@@ -898,6 +949,17 @@ export function StoryboardStudioPage() {
                           {job?.phase === 'failed' ? 'Retry Art' : imgUrl ? 'Regenerate' : 'Generate Art'}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockQueryVariant(0);
+                          setStockPickerSceneId(scene.id);
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] whitespace-nowrap"
+                      >
+                        <Search className="w-3.5 h-3.5 text-indigo-500" />
+                        Find Stock
+                      </button>
                       <label className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] cursor-pointer whitespace-nowrap">
                         <Upload className="w-3.5 h-3.5" />
                         {imgUrl ? 'Replace' : 'Upload'}
@@ -915,7 +977,12 @@ export function StoryboardStudioPage() {
                       {imgUrl && (
                         <button
                           type="button"
-                          onClick={() => updateScene(scene.id, { mediaAssetId: undefined })}
+                          onClick={() =>
+                            updateScene(scene.id, {
+                              mediaAssetId: undefined,
+                              imageAttribution: undefined,
+                            })
+                          }
                           title="Remove image"
                           aria-label="Remove scene image"
                           className="inline-flex items-center justify-center px-2 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-500 hover:text-rose-500"
@@ -924,6 +991,16 @@ export function StoryboardStudioPage() {
                         </button>
                       )}
                     </div>
+                    {scene.imageAttribution && imgUrl && (
+                      <StockImageAttributionBadge
+                        attribution={scene.imageAttribution}
+                        compact
+                        onRefreshSearch={() => {
+                          setStockQueryVariant(0);
+                          setStockPickerSceneId(scene.id);
+                        }}
+                      />
+                    )}
                   </div>
 
                   {/* Scene Details */}
@@ -1090,6 +1167,80 @@ export function StoryboardStudioPage() {
           onApply={handleApplyCroppedImage}
         />
       )}
+
+      {stockPickerSceneId && (() => {
+        const targetScene = scenes.find((s) => s.id === stockPickerSceneId);
+        if (!targetScene) return null;
+        const suggestedQuery = extractVisualSearchQuery(targetScene, stockQueryVariant);
+        const handleSelectForScene = async (payload: SelectedStockImagePayload) => {
+          const assetId = `stock_${targetScene.id}_${Date.now()}`;
+          await saveMediaAsset({
+            id: assetId,
+            projectId: activeProject.id,
+            kind: 'image',
+            mimeType: payload.mimeType || 'image/jpeg',
+            name: `${payload.item.provider}-${payload.item.externalId}.jpg`,
+            dataUrl: payload.imageUrl,
+            createdAt: new Date().toISOString(),
+          });
+          setMediaMap((prev) => ({ ...prev, [assetId]: payload.imageUrl }));
+          updateScene(targetScene.id, {
+            mediaAssetId: assetId,
+            imageAttribution: payload.attribution,
+          });
+          setStockPickerSceneId(null);
+          notify(`Applied ${payload.item.sourceName} image to Scene ${targetScene.sceneNumber}.`, 'success');
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search stock image for scene"
+            onClick={() => setStockPickerSceneId(null)}
+          >
+            <div
+              className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-[#242B3D]">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                    Find Stock Image · Scene {targetScene.sceneNumber}: {targetScene.title}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Nothing is auto-inserted. Review options and click Use for Scene to confirm.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStockPickerSceneId(null)}
+                  aria-label="Close stock image picker"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 overflow-y-auto">
+                <StockImageSearchPanel
+                  compact
+                  autoSearchOnMount
+                  initialQuery={suggestedQuery}
+                  defaultOrientation="landscape"
+                  defaultAspect="16:9"
+                  selectLabel="Use for Scene"
+                  onRegenerateQuery={() => {
+                    const nextVariant = stockQueryVariant + 1;
+                    setStockQueryVariant(nextVariant);
+                    return extractVisualSearchQuery(targetScene, nextVariant);
+                  }}
+                  onSelect={handleSelectForScene}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </StudioLayout>
   );
 }
