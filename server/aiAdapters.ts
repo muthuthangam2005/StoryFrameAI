@@ -651,6 +651,381 @@ export async function generateStory(
   };
 }
 
+// =========================================================================
+// BOOK CREATION STUDIO: Outline, Chapter-by-Chapter & Writing Assistant
+// =========================================================================
+
+async function runTextProviderPrompt(
+  uid: string,
+  provider: ProviderId,
+  model: string,
+  system: string,
+  user: string,
+  opts: { maxTokens?: number; jsonMode?: boolean; taskLabel?: string } = {},
+): Promise<{ raw: string; usedByok: boolean; quota: QuotaSnapshot }> {
+  const modelMeta = findModel(model, 'text', provider);
+  if (!modelMeta) {
+    const providerName = findProvider(provider)?.name || provider;
+    throw new Error(
+      `Model "${model}" is not supported for text generation on ${providerName}. Choose a supported model and retry.`,
+    );
+  }
+  const maxTokens = opts.maxTokens ?? 4096;
+
+  if (provider === 'gemini') {
+    const { client, usedByok } = getGeminiClientForUser(uid, !modelMeta.requiresUserKey, false);
+    try {
+      const interaction = await client.interactions.create({
+        model,
+        system_instruction: system,
+        input: user,
+        store: false,
+      });
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        throw new Error('Google AI Studio returned an empty response. Please try again or switch models.');
+      }
+      const quota = recordProviderUsage(uid, 'gemini', model, {
+        tokensUsed: estimateTokens(system + user + raw),
+      });
+      return { raw, usedByok, quota };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `${opts.taskLabel || 'Generation'} failed.`;
+      if (msg.includes('429') || msg.toLowerCase().includes('quota')) {
+        recordProviderUsage(uid, 'gemini', model, { status: 429 });
+        throw new Error(
+          'Google AI Studio rate limit or quota reached (HTTP 429). Wait briefly or switch to another AI model.',
+        );
+      }
+      if (/401|403|api[_ ]?key/i.test(msg)) {
+        throw new Error(
+          'Google AI Studio rejected the API key. Check your key in Provider Settings or switch to another model.',
+        );
+      }
+      throw new Error(redactApiSecrets(msg));
+    }
+  }
+
+  if (provider === 'cohere') {
+    const { content, usedByok, quota } = await callCohereChat(uid, model, system, user, maxTokens);
+    return { raw: content, usedByok, quota };
+  }
+
+  if (provider === 'cloudflare') {
+    const { content, usedByok, quota } = await callCloudflareChat(uid, model, system, user, maxTokens);
+    return { raw: content, usedByok, quota };
+  }
+
+  const { content, usedByok, quota } = await callOpenAICompatibleChat(
+    uid,
+    provider,
+    model,
+    [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    { maxTokens, jsonMode: Boolean(opts.jsonMode) },
+  );
+  return { raw: content, usedByok, quota };
+}
+
+export interface BookOutlineRequest {
+  title?: string;
+  idea?: string;
+  description?: string;
+  sourceText?: string;
+  genre: string;
+  audience: string;
+  language: string;
+  style: string;
+  tone: string;
+  chapterCount: number;
+  chapterLength: 'Short' | 'Medium' | 'Long';
+  perspective: string;
+  mainCharacters?: string;
+  setting?: string;
+  provider: ProviderId;
+  model: string;
+}
+
+export interface BookOutlineResult {
+  title: string;
+  subtitle: string;
+  description: string;
+  setting: string;
+  beginning: string;
+  middle: string;
+  ending: string;
+  characters: Array<{ name: string; role: string; visualDescription: string }>;
+  chapters: Array<{
+    chapterNumber: number;
+    title: string;
+    summary: string;
+    keyEvents: string;
+    characterFocus: string;
+    imagePrompt: string;
+  }>;
+  providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+  quota: QuotaSnapshot;
+}
+
+export async function generateBookOutline(
+  uid: string,
+  params: BookOutlineRequest,
+): Promise<BookOutlineResult> {
+  const providerName = findProvider(params.provider)?.name || params.provider;
+  const wordHint =
+    params.chapterLength === 'Short' ? '600–900' : params.chapterLength === 'Long' ? '1,500–2,200' : '900–1,400';
+
+  const system = [
+    `You are a senior book architect and developmental editor writing in ${params.language}.`,
+    `Design a cohesive, well-structured ${params.genre} book for ${params.audience} readers.`,
+    `Tone: ${params.tone}. Writing style: ${params.style}. Narrative perspective: ${params.perspective}.`,
+    `Target ${params.chapterCount} distinct chapters (~${wordHint} words each).`,
+    'Ensure clear narrative progression with zero duplicate chapter ideas.',
+    'Return ONLY valid JSON with keys: title, subtitle, description, setting, beginning, middle, ending, characters ([{name, role, visualDescription}]), chapters ([{chapterNumber, title, summary, keyEvents, characterFocus, imagePrompt}]).',
+  ].join(' ');
+
+  const user = [
+    params.title ? `Preferred Title: ${params.title}` : '',
+    params.idea ? `Book Concept / Idea:\n${params.idea}` : '',
+    params.description ? `Short Description:\n${params.description}` : '',
+    params.mainCharacters ? `Main Characters:\n${params.mainCharacters}` : '',
+    params.setting ? `Setting & World-Building:\n${params.setting}` : '',
+    params.sourceText ? `Reference Source Material (excerpt):\n${params.sourceText.slice(0, 24000)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const { raw, usedByok, quota } = await runTextProviderPrompt(
+    uid,
+    params.provider,
+    params.model,
+    system,
+    user,
+    { maxTokens: 4096, jsonMode: true, taskLabel: 'Book outline generation' },
+  );
+
+  const parsed = safeParseJsonObject<Partial<BookOutlineResult>>(raw, providerName);
+  const rawChapters = Array.isArray(parsed.chapters) ? parsed.chapters : [];
+  const chapters = rawChapters.slice(0, 40).map((ch, idx) => ({
+    chapterNumber: idx + 1,
+    title: typeof ch.title === 'string' && ch.title.trim() ? ch.title.trim() : `Chapter ${idx + 1}`,
+    summary: typeof ch.summary === 'string' ? ch.summary.trim() : '',
+    keyEvents: typeof ch.keyEvents === 'string' ? ch.keyEvents.trim() : '',
+    characterFocus: typeof ch.characterFocus === 'string' ? ch.characterFocus.trim() : '',
+    imagePrompt:
+      typeof ch.imagePrompt === 'string' && ch.imagePrompt.trim()
+        ? ch.imagePrompt.trim()
+        : `${parsed.title || 'Book'} — ${ch.title || `Chapter ${idx + 1}`} illustration`,
+  }));
+
+  return {
+    title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : params.title || 'Untitled Book',
+    subtitle: typeof parsed.subtitle === 'string' ? parsed.subtitle.trim() : '',
+    description: typeof parsed.description === 'string' ? parsed.description.trim() : params.description || '',
+    setting: typeof parsed.setting === 'string' ? parsed.setting.trim() : params.setting || '',
+    beginning: typeof parsed.beginning === 'string' ? parsed.beginning.trim() : '',
+    middle: typeof parsed.middle === 'string' ? parsed.middle.trim() : '',
+    ending: typeof parsed.ending === 'string' ? parsed.ending.trim() : '',
+    characters: Array.isArray(parsed.characters)
+      ? parsed.characters.slice(0, 20).map((c) => ({
+          name: String(c?.name || 'Character').slice(0, 80),
+          role: String(c?.role || 'Supporting').slice(0, 120),
+          visualDescription: String(c?.visualDescription || '').slice(0, 400),
+        }))
+      : [],
+    chapters:
+      chapters.length > 0
+        ? chapters
+        : Array.from({ length: Math.min(40, Math.max(1, params.chapterCount)) }, (_, i) => ({
+            chapterNumber: i + 1,
+            title: `Chapter ${i + 1}`,
+            summary: '',
+            keyEvents: '',
+            characterFocus: '',
+            imagePrompt: '',
+          })),
+    providerMeta: { provider: params.provider, model: params.model, usedByok },
+    quota,
+  };
+}
+
+export interface BookChapterRequest {
+  bookTitle: string;
+  subtitle?: string;
+  bookDescription?: string;
+  genre: string;
+  audience: string;
+  language: string;
+  style: string;
+  tone: string;
+  perspective: string;
+  setting?: string;
+  characters?: Array<{ name: string; role: string; visualDescription?: string }>;
+  totalChapters: number;
+  chapterNumber: number;
+  chapterTitle: string;
+  chapterSummary: string;
+  keyEvents?: string;
+  previousSummaries?: Array<{ chapterNumber: number; title: string; summary: string }>;
+  targetWords: number;
+  additionalNotes?: string;
+  provider: ProviderId;
+  model: string;
+}
+
+export async function generateBookChapter(
+  uid: string,
+  params: BookChapterRequest,
+): Promise<{
+  chapterTitle: string;
+  content: string;
+  summary: string;
+  imagePrompt: string;
+  providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+  quota: QuotaSnapshot;
+}> {
+  const providerName = findProvider(params.provider)?.name || params.provider;
+  const recentContext = (params.previousSummaries || []).slice(-6);
+
+  const system = [
+    `You are an accomplished ${params.genre} author writing Chapter ${params.chapterNumber} of ${params.totalChapters} in ${params.language}.`,
+    `Target audience: ${params.audience}. Tone: ${params.tone}. Style: ${params.style}. Perspective: ${params.perspective}.`,
+    `Write engaging, publication-ready prose of approximately ${params.targetWords} words organized into clear paragraphs (separate paragraphs with blank lines).`,
+    'Maintain continuity with previous chapters and character descriptions without repeating already-covered exposition.',
+    'Return ONLY valid JSON with keys: chapterTitle, content (full chapter prose without markdown code fences), summary (2-sentence continuity summary for later chapters), imagePrompt (concise visual description for a chapter illustration).',
+  ].join(' ');
+
+  const user = [
+    `Book: ${params.bookTitle}${params.subtitle ? ` — ${params.subtitle}` : ''}`,
+    params.bookDescription ? `Premise: ${params.bookDescription.slice(0, 800)}` : '',
+    params.setting ? `Setting: ${params.setting.slice(0, 600)}` : '',
+    params.characters?.length
+      ? `Characters:\n${params.characters
+          .slice(0, 12)
+          .map((c) => `- ${c.name} (${c.role})${c.visualDescription ? `: ${c.visualDescription}` : ''}`)
+          .join('\n')}`
+      : '',
+    recentContext.length
+      ? `Previous Chapter Summaries (maintain continuity, do not repeat):\n${recentContext
+          .map((p) => `Ch ${p.chapterNumber} "${p.title}": ${p.summary}`)
+          .join('\n')}`
+      : '',
+    `Current Assignment — Chapter ${params.chapterNumber}: "${params.chapterTitle}"`,
+    params.chapterSummary ? `Planned Summary: ${params.chapterSummary}` : '',
+    params.keyEvents ? `Key Events to Cover: ${params.keyEvents}` : '',
+    params.additionalNotes ? `Author Notes: ${params.additionalNotes}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const { raw, usedByok, quota } = await runTextProviderPrompt(
+    uid,
+    params.provider,
+    params.model,
+    system,
+    user,
+    { maxTokens: 4096, jsonMode: true, taskLabel: 'Chapter generation' },
+  );
+
+  let chapterTitle = params.chapterTitle;
+  let content = raw;
+  let summary = params.chapterSummary;
+  let imagePrompt = `${params.bookTitle} ${params.chapterTitle}`;
+
+  try {
+    const parsed = safeParseJsonObject<{
+      chapterTitle?: string;
+      content?: string;
+      summary?: string;
+      imagePrompt?: string;
+    }>(raw, providerName);
+    if (typeof parsed.content === 'string' && parsed.content.trim()) {
+      content = parsed.content.trim();
+      chapterTitle =
+        typeof parsed.chapterTitle === 'string' && parsed.chapterTitle.trim()
+          ? parsed.chapterTitle.trim()
+          : params.chapterTitle;
+      summary =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : params.chapterSummary;
+      imagePrompt =
+        typeof parsed.imagePrompt === 'string' && parsed.imagePrompt.trim()
+          ? parsed.imagePrompt.trim()
+          : imagePrompt;
+    }
+  } catch {
+    // If provider returned clean prose instead of JSON wrapper, preserve it directly
+    content = raw.trim();
+  }
+
+  return {
+    chapterTitle,
+    content,
+    summary,
+    imagePrompt,
+    providerMeta: { provider: params.provider, model: params.model, usedByok },
+    quota,
+  };
+}
+
+export async function assistBookWriting(
+  uid: string,
+  params: {
+    action: 'continue' | 'rewrite' | 'expand' | 'summarize' | 'grammar';
+    text: string;
+    context?: string;
+    language: string;
+    tone: string;
+    style: string;
+    provider: ProviderId;
+    model: string;
+  },
+): Promise<{
+  text: string;
+  providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+  quota: QuotaSnapshot;
+}> {
+  const instructions: Record<typeof params.action, string> = {
+    continue:
+      'Continue the narrative seamlessly from the final sentence with 2–4 well-paced paragraphs matching voice, POV, and tone. Return ONLY the continuation text.',
+    rewrite:
+      'Rewrite the provided passage to be clearer, sharper, and more vivid while preserving its meaning and voice. Return ONLY the rewritten text.',
+    expand:
+      'Expand the provided passage with richer sensory details, deeper emotion, and stronger pacing without inventing contradictory plot facts. Return ONLY the expanded text.',
+    summarize:
+      'Summarize the provided passage into a crisp 2–3 sentence summary suitable for chapter notes and continuity tracking. Return ONLY the summary.',
+    grammar:
+      'Correct grammar, spelling, punctuation, and awkward phrasing while preserving the author’s voice and meaning. Return ONLY the corrected text.',
+  };
+
+  const system = `You are an expert book editor working in ${params.language} (${params.style} style, ${params.tone} tone). Follow the instruction strictly with zero preamble or commentary.`;
+  const user = [
+    `Instruction: ${instructions[params.action]}`,
+    params.context ? `Book / Chapter Context:\n${params.context.slice(0, 2000)}` : '',
+    `Text:\n${params.text.slice(0, 12000)}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const { raw, usedByok, quota } = await runTextProviderPrompt(
+    uid,
+    params.provider,
+    params.model,
+    system,
+    user,
+    { maxTokens: 2400, jsonMode: false, taskLabel: `Writing assist (${params.action})` },
+  );
+
+  return {
+    text: raw.trim(),
+    providerMeta: { provider: params.provider, model: params.model, usedByok },
+    quota,
+  };
+}
+
 export async function refineStorySection(
   uid: string,
   params: {

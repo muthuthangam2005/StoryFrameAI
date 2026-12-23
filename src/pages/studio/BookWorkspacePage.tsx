@@ -1,37 +1,54 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   BookOpen,
+  Check,
+  CheckCircle2,
   Copy,
   Crop,
   Download,
   FileText,
   Image as ImageIcon,
+  Layout,
+  ListTree,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  PenTool,
   Plus,
+  Save,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
-import { ImageCropAdjustModal } from '../../components/ImageCropAdjustModal';
+import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
+import { BookRichEditor, type BookAssistAction } from '../../components/BookRichEditor';
+import {
+  ImageCropAdjustModal,
+  type CroppedImageResult,
+} from '../../components/ImageCropAdjustModal';
 import { AiHordeRecoveryCard, formatHordePhaseLabel } from '../../components/AiHordeRecoveryCard';
 import {
   StockImageSearchPanel,
   type SelectedStockImagePayload,
 } from '../../components/StockImageSearchPanel';
 import { StockImageAttributionBadge } from '../../components/StockImageAttributionBadge';
-import { extractVisualSearchQuery } from '../../lib/stockImageClient';
 import { useProjects } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
+import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/useProviderData';
 import { apiRequest } from '../../lib/apiClient';
 import {
-  AI_HORDE_FREE_RETRY_PRESET,
   AiHordeClientError,
   FREE_DEFAULT_SAMPLER,
   FREE_DEFAULT_STEPS,
@@ -39,25 +56,86 @@ import {
   type AiHordeProgressUpdate,
   type AiHordeSuggestedConfig,
 } from '../../lib/aiHordeClient';
-import { exportIllustratedBookDocx, exportIllustratedBookPdf } from '../../lib/bookExporters';
+import {
+  exportBookDocx,
+  exportBookEpub,
+  exportBookPdf,
+} from '../../lib/bookExporters';
+import {
+  BOOK_MAX_CHAPTERS,
+  BOOK_PAGE_SIZES,
+  BOOK_STARTER_TEMPLATES,
+  CHAPTER_TARGET_WORDS,
+  chaptersToScenes,
+  compileFullStoryBody,
+  computeBookStats,
+  countBookWords,
+  countOccurrencesInBook,
+  createBlankChapter,
+  DEFAULT_BOOK_META,
+  parseBookMeta,
+  parseCharactersText,
+  readBookChapters,
+  renumberChapters,
+  replaceAllInBook,
+  serializeBookMeta,
+  type BookChapter,
+  type BookChapterLength,
+  type BookDocumentMeta,
+  type BookFontFamily,
+  type BookImagePosition,
+  type BookPageSize,
+  type BookStarterTemplate,
+} from '../../lib/bookModel';
 import { extractDocumentContent } from '../../lib/documentExtractor';
 import { listMediaForProject, saveMediaAsset } from '../../lib/mediaDb';
-import {
-  BOOK_WORKSPACE_TAG,
-  createBlankBookPage,
-  renumberBookPages,
-} from '../../lib/workspaceDomains';
-import type { BookPageLayout, ComicPage, SceneItem } from '../../types/storyframe';
+import { extractVisualSearchQuery } from '../../lib/stockImageClient';
+import { BOOK_WORKSPACE_TAG } from '../../lib/workspaceDomains';
+import type { CharacterItem, ProviderId, QuotaSnapshot, StoryProject } from '../../types/storyframe';
 
-type BookStep = 'story' | 'pages' | 'preview';
+type BookStudioTab = 'setup' | 'outline' | 'write' | 'export';
 
-const PAGE_LAYOUTS: Array<{ id: BookPageLayout; label: string; desc: string }> = [
-  { id: 'cover', label: 'Cover', desc: 'Centered title & hero artwork' },
-  { id: 'image_top', label: 'Image Top', desc: 'Artwork above narrative text' },
-  { id: 'split', label: 'Split', desc: 'Image left, text right' },
-  { id: 'full_text', label: 'Full Text', desc: 'Clean chapter page' },
-  { id: 'full_image', label: 'Full Art', desc: 'Large illustration + caption' },
-  { id: 'comic', label: 'Comic Notes', desc: 'Dialogue captions below art' },
+const GENRE_OPTIONS = [
+  'Fiction',
+  'Fantasy',
+  'Science Fiction',
+  'Mystery & Thriller',
+  'Romance',
+  "Children's Fiction",
+  'Young Adult',
+  'Non-Fiction',
+  'Self-Help & Productivity',
+  'History & Biography',
+  'Educational Guide',
+  'Poetry & Essays',
+];
+
+const AUDIENCE_OPTIONS = [
+  'General Readers',
+  'Children (Ages 5–8)',
+  'Middle Grade',
+  'Young Adult',
+  'Adult',
+  'Students & Educators',
+  'Professionals',
+];
+
+const PERSPECTIVE_OPTIONS = [
+  'Third-person limited',
+  'Third-person omniscient',
+  'First-person',
+  'Second-person (You)',
+];
+
+const LANGUAGE_OPTIONS = [
+  'English',
+  'Spanish',
+  'French',
+  'German',
+  'Portuguese',
+  'Hindi',
+  'Tamil',
+  'Japanese',
 ];
 
 export function BookWorkspacePage() {
@@ -66,52 +144,165 @@ export function BookWorkspacePage() {
     activeBookProject,
     setActiveProjectForDomain,
     createAndSelectProject,
-    createEmptyWorkspaceProject,
     updateProjectById,
+    saveNow,
+    duplicateProject,
+    renameProject,
     removeProject,
+    savingState,
   } = useProjects();
   const { notify, confirm } = useToast();
+  const {
+    providers,
+    models,
+    vaultStatuses,
+    usageSnapshots,
+    updateVaultStatus,
+    updateQuotaSnapshot,
+    getVaultStatus,
+    getProviderMeta,
+  } = useProviderData();
 
-  const [step, setStep] = useState<BookStep>('story');
-  const [selectedPageIdx, setSelectedPageIdx] = useState(0);
+  const project = activeBookProject;
+  const chapters = useMemo(() => readBookChapters(project), [project]);
+  const meta = useMemo(() => parseBookMeta(project), [project]);
+  const stats = useMemo(
+    () => computeBookStats(chapters, meta.layout.pageSize),
+    [chapters, meta.layout.pageSize],
+  );
+
+  // Responsive 3-pane layout state
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [tab, setTab] = useState<BookStudioTab>('setup');
+  const [selectedChapterIdx, setSelectedChapterIdx] = useState(0);
+  const [previewPageIdx, setPreviewPageIdx] = useState(0);
+
+  // Local media map for active book project
   const [mediaMap, setMediaMap] = useState<Map<string, string>>(new Map());
 
-  // Story creation state
-  const [idea, setIdea] = useState('');
-  const [bookStyle, setBookStyle] = useState('Children Illustrated');
-  const [audience, setAudience] = useState('Children (Ages 5–8)');
-  const [pageTarget, setPageTarget] = useState(5);
-  const [generatingStory, setGeneratingStory] = useState(false);
+  // Selected AI model composite key (`provider::modelId`)
+  const textModels = useMemo(() => models.filter((m) => m.task === 'text'), [models]);
+  const defaultModelKey = useMemo(() => {
+    const geminiDefault = textModels.find((m) => m.provider === 'gemini' && m.id === 'gemini-3.5-flash-lite');
+    const first = geminiDefault || textModels[0];
+    return first ? makeModelKey(first.provider, first.id) : 'gemini::gemini-3.5-flash-lite';
+  }, [textModels]);
+
+  const [selectedModelKey, setSelectedModelKey] = useState<string>(defaultModelKey);
+  const [modelErrorBanner, setModelErrorBanner] = useState<string | null>(null);
+  const modelSelectRef = useRef<HTMLDivElement | null>(null);
+
+  // Setup draft state (for creating a new book or regenerating outline)
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftIdea, setDraftIdea] = useState('');
+  const [draftDescription, setDraftDescription] = useState('');
+  const [draftGenre, setDraftGenre] = useState('Fiction');
+  const [draftAudience, setDraftAudience] = useState('General Readers');
+  const [draftLanguage, setDraftLanguage] = useState('English');
+  const [draftStyle, setDraftStyle] = useState('Narrative');
+  const [draftTone, setDraftTone] = useState('Engaging');
+  const [draftPerspective, setDraftPerspective] = useState('Third-person limited');
+  const [draftChapterCount, setDraftChapterCount] = useState(8);
+  const [draftChapterLength, setDraftChapterLength] = useState<BookChapterLength>('Medium');
+  const [draftCharactersText, setDraftCharactersText] = useState('');
+  const [draftSetting, setDraftSetting] = useState('');
   const [extractingDoc, setExtractingDoc] = useState(false);
 
-  // Page artwork generation state (AI Horde free default)
+  // Generation progress & abort controllers
+  const [generatingOutline, setGeneratingOutline] = useState(false);
+  const [generatingChapterId, setGeneratingChapterId] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number; label: string } | null>(null);
+  const abortTextRef = useRef<AbortController | null>(null);
+  const batchCancelRef = useRef(false);
+
+  // AI Writing Assistant suggestion preview (never overwrites user text silently)
+  const [assisting, setAssisting] = useState(false);
+  const [assistResult, setAssistResult] = useState<{
+    action: BookAssistAction;
+    text: string;
+    originalSelection: string;
+  } | null>(null);
+
+  // Illustration generation / stock search / upload state
+  const [artEngine, setArtEngine] = useState<'aihorde' | 'cloudflare'>('aihorde');
   const [artProgress, setArtProgress] = useState<AiHordeProgressUpdate | null>(null);
   const [artRecovery, setArtRecovery] = useState<{
-    pageId: string;
+    target: string;
     message: string;
     code?: string;
     requiredKudos?: number;
     suggestedConfig: AiHordeSuggestedConfig;
   } | null>(null);
-  const [generatingArtPageId, setGeneratingArtPageId] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const [generatingArtTarget, setGeneratingArtTarget] = useState<string | null>(null);
+  const abortArtRef = useRef<AbortController | null>(null);
 
-  // Image upload/crop modal state
-  const [cropFile, setCropFile] = useState<File | null>(null);
-  const [cropTargetPageId, setCropTargetPageId] = useState<string | null>(null);
-  const [stockPickerPageId, setStockPickerPageId] = useState<string | null>(null);
+  const [stockModalTarget, setStockModalTarget] = useState<'cover' | string | null>(null);
   const [stockQueryVariant, setStockQueryVariant] = useState(0);
+  const [cropFile, setCropFile] = useState<File | null>(null);
+  const [cropTarget, setCropTarget] = useState<'cover' | string | null>(null);
 
-  // Preview & export state
-  const [spreadMode, setSpreadMode] = useState(false);
-  const [previewIdx, setPreviewIdx] = useState(0);
-  const [exporting, setExporting] = useState<'pdf' | 'docx' | null>(null);
+  // Export state
+  const [exporting, setExporting] = useState<'pdf' | 'print' | 'docx' | 'epub' | null>(null);
+  const [renamingOpen, setRenamingOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
 
-  const project = activeBookProject;
-  const pages: ComicPage[] = project?.comicPages || [];
-  const activePage = pages[selectedPageIdx] || pages[0] || null;
+  const activeChapter = chapters[selectedChapterIdx] || chapters[0] || null;
+  const activeSelection = useMemo(() => parseModelKey(selectedModelKey), [selectedModelKey]);
+  const activeModelMeta = useMemo(
+    () => textModels.find((m) => m.provider === activeSelection.provider && m.id === activeSelection.modelId),
+    [textModels, activeSelection],
+  );
+  const activeProviderVault = getVaultStatus(activeSelection.provider);
+  const activeProviderMeta = getProviderMeta(activeSelection.provider);
 
-  // Load media strictly for the active Book project
+  const cloudflareModels = useMemo(
+    () => models.filter((m) => m.task === 'image' && m.provider === 'cloudflare'),
+    [models],
+  );
+  const cloudflareVault = getVaultStatus('cloudflare');
+
+  // Sync selected model from active project's saved providerMeta
+  useEffect(() => {
+    if (!project) return;
+    const savedProvider = meta.selectedProvider || project.providerMeta?.provider;
+    const savedModel = meta.selectedModel || project.providerMeta?.model;
+    if (savedProvider && savedModel) {
+      const exists = textModels.some((m) => m.provider === savedProvider && m.id === savedModel);
+      if (exists || textModels.length === 0) {
+        setSelectedModelKey(makeModelKey(savedProvider as ProviderId, savedModel));
+      }
+    }
+    setDraftTitle(project.title || '');
+    setDraftDescription(project.summary || '');
+    setDraftGenre(meta.genre || 'Fiction');
+    setDraftAudience(project.audience || 'General Readers');
+    setDraftLanguage(project.language || 'English');
+    setDraftStyle(project.style || 'Narrative');
+    setDraftTone(project.tone || 'Engaging');
+    setDraftPerspective(meta.perspective || 'Third-person limited');
+    setDraftChapterLength(meta.chapterLength || 'Medium');
+    setDraftSetting(meta.setting || '');
+    if (project.characters?.length) {
+      setDraftCharactersText(
+        project.characters.map((c) => `${c.name}: ${c.visualDescription || c.role}`).join('\n'),
+      );
+    }
+    if (chapters.length > 0) {
+      setDraftChapterCount(Math.min(BOOK_MAX_CHAPTERS, Math.max(1, chapters.length)));
+    }
+    // Only re-hydrate when switching active project ID
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id]);
+
+  // Ensure default model key updates once registry finishes loading
+  useEffect(() => {
+    if (textModels.length > 0 && !activeModelMeta) {
+      setSelectedModelKey(defaultModelKey);
+    }
+  }, [activeModelMeta, defaultModelKey, textModels.length]);
+
+  // Load media strictly for active book project
   useEffect(() => {
     if (!project) {
       setMediaMap(new Map());
@@ -133,113 +324,212 @@ export function BookWorkspacePage() {
     };
   }, [project?.id]);
 
-  // Clamp selected page index when project changes
+  // Clamp active chapter & preview index
   useEffect(() => {
-    if (selectedPageIdx >= pages.length && pages.length > 0) {
-      setSelectedPageIdx(pages.length - 1);
+    if (selectedChapterIdx >= chapters.length && chapters.length > 0) {
+      setSelectedChapterIdx(chapters.length - 1);
     }
-    if (previewIdx >= pages.length && pages.length > 0) {
-      setPreviewIdx(0);
+    if (previewPageIdx >= chapters.length && chapters.length > 0) {
+      setPreviewPageIdx(0);
     }
-  }, [pages.length, previewIdx, selectedPageIdx]);
+  }, [chapters.length, previewPageIdx, selectedChapterIdx]);
 
-  const updatePages = (updater: (curr: ComicPage[]) => ComicPage[]) => {
+  // Project mutators (strictly keeping Firestore-compatible fields!)
+  const persistBookUpdate = (
+    updater: (prev: { project: StoryProject; chapters: BookChapter[]; meta: BookDocumentMeta }) => {
+      title?: string;
+      summary?: string;
+      style?: string;
+      tone?: string;
+      audience?: string;
+      language?: string;
+      beginning?: string;
+      characters?: CharacterItem[];
+      chapters?: BookChapter[];
+      meta?: BookDocumentMeta;
+      providerMeta?: { provider: string; model: string; usedByok?: boolean };
+    },
+    immediate = false,
+  ) => {
     if (!project) return;
-    updateProjectById(project.id, (prev) => ({
-      ...prev,
-      comicPages: renumberBookPages(updater(prev.comicPages || [])).slice(0, 12),
+    updateProjectById(
+      project.id,
+      (prev) => {
+        const currChapters = readBookChapters(prev);
+        const currMeta = parseBookMeta(prev);
+        const patch = updater({ project: prev, chapters: currChapters, meta: currMeta });
+        const nextChapters = patch.chapters ? renumberChapters(patch.chapters) : currChapters;
+        const nextMeta = patch.meta || currMeta;
+        return {
+          ...prev,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+          ...(patch.style !== undefined ? { style: patch.style } : {}),
+          ...(patch.tone !== undefined ? { tone: patch.tone } : {}),
+          ...(patch.audience !== undefined ? { audience: patch.audience } : {}),
+          ...(patch.language !== undefined ? { language: patch.language } : {}),
+          ...(patch.beginning !== undefined ? { beginning: patch.beginning } : {}),
+          ...(patch.characters !== undefined ? { characters: patch.characters } : {}),
+          ...(patch.providerMeta !== undefined ? { providerMeta: patch.providerMeta } : {}),
+          narrationStyle: BOOK_WORKSPACE_TAG,
+          scenes: chaptersToScenes(nextChapters),
+          storyBody: compileFullStoryBody(nextChapters),
+          ending: serializeBookMeta(nextMeta),
+        };
+      },
+      immediate,
+    );
+  };
+
+  const updateMeta = (patch: Partial<BookDocumentMeta>, immediate = false) => {
+    persistBookUpdate(
+      ({ meta: curr }) => ({
+        meta: { ...curr, ...patch },
+      }),
+      immediate,
+    );
+  };
+
+  const updateLayout = (patch: Partial<BookDocumentMeta['layout']>) => {
+    persistBookUpdate(({ meta: curr }) => ({
+      meta: { ...curr, layout: { ...curr.layout, ...patch } },
     }));
   };
 
-  const handleCreateBlankBook = async () => {
-    const created = await createEmptyWorkspaceProject('book', 'New Illustrated Book');
-    updateProjectById(
-      created.id,
-      (prev) => ({
-        ...prev,
-        comicPages: [
-          createBlankBookPage(1, { bookLayout: 'cover', title: prev.title, bodyText: '' }),
-          createBlankBookPage(2, { bookLayout: 'image_top', title: 'Chapter 1', bodyText: '' }),
-        ],
+  const updateChapters = (updater: (curr: BookChapter[]) => BookChapter[], immediate = false) => {
+    persistBookUpdate(
+      ({ chapters: curr }) => ({
+        chapters: updater(curr),
       }),
-      true,
+      immediate,
     );
-    setSelectedPageIdx(0);
-    setStep('pages');
-    notify('New book created.', 'success');
   };
 
-  const handleGenerateBookStory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!idea.trim()) {
-      notify('Enter a short book idea or topic first.', 'error');
-      return;
-    }
-    setGeneratingStory(true);
-    try {
-      const result = await apiRequest<{
-        title: string;
-        summary: string;
-        storyBody: string;
-        scenes: Array<Omit<SceneItem, 'id'>>;
-        characters: Array<{ name: string; role: string; visualDescription: string }>;
-      }>('/api/ai/story', {
-        method: 'POST',
-        body: {
-          idea: idea.trim(),
-          style: bookStyle,
-          length: 'Medium',
-          audience,
-          language: 'English',
-          tone: 'Warm',
-          sceneCount: pageTarget,
-          characterCount: 3,
-          narrationStyle: 'Storyteller',
-        },
-      });
-
-      const generatedPages: ComicPage[] = [
-        createBlankBookPage(1, {
-          bookLayout: 'cover',
-          title: result.title || 'Illustrated Book',
-          caption: `${bookStyle} · ${audience}`,
-          bodyText: result.summary || '',
-          imagePrompt: `Book cover illustration for "${result.title}", ${bookStyle} style`,
+  const handleModelChange = (compositeKey: string) => {
+    setSelectedModelKey(compositeKey);
+    setModelErrorBanner(null);
+    const { provider, modelId } = parseModelKey(compositeKey);
+    if (project) {
+      persistBookUpdate(
+        ({ meta: curr }) => ({
+          meta: { ...curr, selectedProvider: provider, selectedModel: modelId },
+          providerMeta: {
+            provider,
+            model: modelId,
+            usedByok: Boolean(getVaultStatus(provider)?.verified),
+          },
         }),
-        ...(result.scenes || []).slice(0, 11).map((sc, idx) =>
-          createBlankBookPage(idx + 2, {
-            bookLayout: idx % 2 === 0 ? 'image_top' : 'split',
-            title: sc.title || `Chapter ${idx + 1}`,
-            bodyText: sc.narration || sc.description || '',
-            caption: sc.dialogue || '',
-            imagePrompt: sc.imagePrompt || sc.description || '',
-          }),
-        ),
-      ];
-
-      await createAndSelectProject({
-        title: result.title || 'Illustrated Book',
-        type: 'comic',
-        summary: result.summary || idea.trim().slice(0, 200),
-        style: bookStyle,
-        audience,
-        language: 'English',
-        narrationStyle: BOOK_WORKSPACE_TAG,
-        storyBody: result.storyBody || '',
-        characters: result.characters || [],
-        scenes: [],
-        comicPages: generatedPages.slice(0, 12),
-      });
-
-      setSelectedPageIdx(0);
-      setStep('pages');
-      setIdea('');
-      notify('Book story and pages created.', 'success');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not generate book story.', 'error');
-    } finally {
-      setGeneratingStory(false);
+        true,
+      );
     }
+  };
+
+  const validateSelectedModel = (): { provider: ProviderId; model: string } | null => {
+    const { provider, modelId } = parseModelKey(selectedModelKey);
+    const found = textModels.find((m) => m.provider === provider && m.id === modelId);
+    if (!found) {
+      const msg = 'Select a supported text-generation AI model before generating.';
+      setModelErrorBanner(msg);
+      notify(msg, 'error');
+      return null;
+    }
+    if (found.requiresUserKey && !getVaultStatus(provider)?.verified) {
+      const msg = `${found.providerName} requires a verified API key before generating. Connect your key in the right panel or switch to a ready model.`;
+      setModelErrorBanner(msg);
+      notify(msg, 'error');
+      setRightOpen(true);
+      return null;
+    }
+    setModelErrorBanner(null);
+    return { provider, model: modelId };
+  };
+
+  const createBookFromValues = async (opts: {
+    title: string;
+    summary: string;
+    sourceText?: string;
+    genre?: string;
+    audience?: string;
+    language?: string;
+    style?: string;
+    tone?: string;
+    perspective?: string;
+    setting?: string;
+    chapterLength?: BookChapterLength;
+    characters?: CharacterItem[];
+    chapters: BookChapter[];
+    subtitle?: string;
+  }) => {
+    const { provider, modelId } = parseModelKey(selectedModelKey);
+    const newMeta: BookDocumentMeta = {
+      ...DEFAULT_BOOK_META,
+      subtitle: opts.subtitle || '',
+      genre: opts.genre || draftGenre,
+      perspective: opts.perspective || draftPerspective,
+      chapterLength: opts.chapterLength || draftChapterLength,
+      setting: opts.setting || draftSetting,
+      selectedProvider: provider,
+      selectedModel: modelId,
+    };
+    const safeChapters = renumberChapters(opts.chapters);
+    const created = await createAndSelectProject({
+      title: opts.title.trim() || 'Untitled Book',
+      type: 'comic',
+      summary: opts.summary.trim().slice(0, 1200),
+      sourceText: opts.sourceText?.slice(0, 38000),
+      style: opts.style || draftStyle,
+      tone: opts.tone || draftTone,
+      audience: opts.audience || draftAudience,
+      language: opts.language || draftLanguage,
+      narrationStyle: BOOK_WORKSPACE_TAG,
+      storyBody: compileFullStoryBody(safeChapters),
+      ending: serializeBookMeta(newMeta),
+      characters: opts.characters || [],
+      scenes: chaptersToScenes(safeChapters),
+      comicPages: [],
+      providerMeta: {
+        provider,
+        model: modelId,
+        usedByok: Boolean(getVaultStatus(provider)?.verified),
+      },
+    });
+    setSelectedChapterIdx(0);
+    return created;
+  };
+
+  const handleApplyTemplate = async (tpl: BookStarterTemplate) => {
+    setDraftGenre(tpl.genre);
+    setDraftAudience(tpl.audience);
+    setDraftStyle(tpl.style);
+    setDraftTone(tpl.tone);
+    setDraftPerspective(tpl.perspective);
+    setDraftChapterLength(tpl.chapterLength);
+    setDraftChapterCount(tpl.chapterCount);
+    setDraftIdea(tpl.idea);
+    setDraftSetting(tpl.setting);
+    setDraftTitle(tpl.id === 'blank' ? 'Untitled Book' : `${tpl.name} Draft`);
+
+    await createBookFromValues({
+      title: tpl.id === 'blank' ? 'Untitled Book' : `${tpl.name} Draft`,
+      subtitle: tpl.subtitle,
+      summary: tpl.idea,
+      genre: tpl.genre,
+      audience: tpl.audience,
+      style: tpl.style,
+      tone: tpl.tone,
+      perspective: tpl.perspective,
+      setting: tpl.setting,
+      chapterLength: tpl.chapterLength,
+      chapters: tpl.sampleChapters.map((c, idx) =>
+        createBlankChapter(idx + 1, {
+          title: c.title,
+          summary: c.summary,
+          keyEvents: c.keyEvents,
+        }),
+      ),
+    });
+    setTab(tpl.id === 'blank' ? 'write' : 'setup');
+    notify(`Started from "${tpl.name}" template.`, 'success');
   };
 
   const handleImportDocument = async (file: File) => {
@@ -251,46 +541,29 @@ export function BookWorkspacePage() {
         .split(/\n{2,}/)
         .map((p) => p.trim())
         .filter(Boolean);
-      const chunkSize = Math.max(1, Math.ceil(paragraphs.length / Math.min(8, Math.max(1, pageTarget))));
-      const importedPages: ComicPage[] = [
-        createBlankBookPage(1, {
-          bookLayout: 'cover',
-          title: cleanTitle,
-          caption: `Imported from ${extracted.sourceKind.toUpperCase()}`,
-          bodyText: paragraphs[0]?.slice(0, 260) || '',
-          imagePrompt: `Book cover art for "${cleanTitle}", warm editorial illustration`,
-        }),
-      ];
-      for (let i = 0; i < paragraphs.length && importedPages.length < 12; i += chunkSize) {
-        const text = paragraphs.slice(i, i + chunkSize).join('\n\n');
-        importedPages.push(
-          createBlankBookPage(importedPages.length + 1, {
-            bookLayout: 'image_top',
-            title: `Page ${importedPages.length + 1}`,
-            bodyText: text.slice(0, 2400),
-            imagePrompt: text.slice(0, 160),
+      const targetCount = Math.min(BOOK_MAX_CHAPTERS, Math.max(1, draftChapterCount));
+      const chunkSize = Math.max(1, Math.ceil(paragraphs.length / targetCount));
+      const importedChapters: BookChapter[] = [];
+      for (let i = 0; i < paragraphs.length && importedChapters.length < BOOK_MAX_CHAPTERS; i += chunkSize) {
+        const chunk = paragraphs.slice(i, i + chunkSize).join('\n\n').slice(0, 22000);
+        importedChapters.push(
+          createBlankChapter(importedChapters.length + 1, {
+            title: `Chapter ${importedChapters.length + 1}`,
+            summary: chunk.slice(0, 220),
+            content: chunk,
+            imagePrompt: chunk.slice(0, 160),
           }),
         );
       }
 
-      await createAndSelectProject({
+      await createBookFromValues({
         title: cleanTitle,
-        type: 'comic',
-        summary: extracted.text.slice(0, 260),
-        sourceText: extracted.text.slice(0, 38000),
-        style: bookStyle,
-        audience,
-        language: 'English',
-        narrationStyle: BOOK_WORKSPACE_TAG,
-        storyBody: extracted.text.slice(0, 58000),
-        characters: [],
-        scenes: [],
-        comicPages: importedPages,
+        summary: extracted.text.slice(0, 280),
+        sourceText: extracted.text,
+        chapters: importedChapters.length ? importedChapters : [createBlankChapter(1)],
       });
-
-      setSelectedPageIdx(0);
-      setStep('pages');
-      notify(`Imported ${importedPages.length} pages from ${file.name}.`, 'success');
+      setTab('write');
+      notify(`Imported ${importedChapters.length} chapters from ${file.name}.`, 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Document import failed.', 'error');
     } finally {
@@ -298,653 +571,1000 @@ export function BookWorkspacePage() {
     }
   };
 
-  const handleAddPage = () => {
+  const handleGenerateOutline = async () => {
+    const validated = validateSelectedModel();
+    if (!validated) return;
+    if (!draftIdea.trim() && !draftTitle.trim() && !project?.sourceText?.trim()) {
+      notify('Enter a book title, idea, or upload source material first.', 'error');
+      return;
+    }
+
+    abortTextRef.current?.abort();
+    const ctrl = new AbortController();
+    abortTextRef.current = ctrl;
+    setGeneratingOutline(true);
+    setModelErrorBanner(null);
+
+    try {
+      const result = await apiRequest<{
+        title: string;
+        subtitle: string;
+        description: string;
+        setting: string;
+        beginning: string;
+        middle: string;
+        ending: string;
+        characters: CharacterItem[];
+        chapters: Array<{
+          chapterNumber: number;
+          title: string;
+          summary: string;
+          keyEvents: string;
+          characterFocus: string;
+          imagePrompt: string;
+        }>;
+        providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+        quota?: QuotaSnapshot;
+      }>('/api/ai/book/outline', {
+        method: 'POST',
+        signal: ctrl.signal,
+        body: {
+          title: draftTitle.trim() || undefined,
+          idea: draftIdea.trim() || undefined,
+          description: draftDescription.trim() || undefined,
+          sourceText: project?.sourceText?.slice(0, 38000) || undefined,
+          genre: draftGenre,
+          audience: draftAudience,
+          language: draftLanguage,
+          style: draftStyle,
+          tone: draftTone,
+          chapterCount: Math.min(BOOK_MAX_CHAPTERS, Math.max(1, draftChapterCount)),
+          chapterLength: draftChapterLength,
+          perspective: draftPerspective,
+          mainCharacters: draftCharactersText.trim() || undefined,
+          setting: draftSetting.trim() || undefined,
+          provider: validated.provider,
+          model: validated.model,
+        },
+      });
+
+      updateQuotaSnapshot(result.quota);
+      const nextChapters: BookChapter[] = (result.chapters || []).map((c, idx) =>
+        createBlankChapter(idx + 1, {
+          title: c.title || `Chapter ${idx + 1}`,
+          summary: c.summary || '',
+          keyEvents: c.keyEvents || '',
+          authorNotes: c.characterFocus ? `Character focus: ${c.characterFocus}` : '',
+          imagePrompt: c.imagePrompt || '',
+        }),
+      );
+
+      if (project) {
+        persistBookUpdate(
+          ({ meta: curr }) => ({
+            title: result.title || project.title,
+            summary: result.description || draftDescription || project.summary,
+            style: draftStyle,
+            tone: draftTone,
+            audience: draftAudience,
+            language: draftLanguage,
+            beginning: result.beginning || '',
+            characters: result.characters?.length ? result.characters : parseCharactersText(draftCharactersText),
+            chapters: nextChapters,
+            meta: {
+              ...curr,
+              subtitle: result.subtitle || curr.subtitle,
+              genre: draftGenre,
+              perspective: draftPerspective,
+              chapterLength: draftChapterLength,
+              setting: result.setting || draftSetting,
+              middleArc: result.middle || '',
+              bookEndingText: result.ending || '',
+              selectedProvider: result.providerMeta.provider,
+              selectedModel: result.providerMeta.model,
+            },
+            providerMeta: result.providerMeta,
+          }),
+          true,
+        );
+      } else {
+        await createBookFromValues({
+          title: result.title || draftTitle || 'Untitled Book',
+          subtitle: result.subtitle || '',
+          summary: result.description || draftDescription || draftIdea.slice(0, 260),
+          genre: draftGenre,
+          audience: draftAudience,
+          language: draftLanguage,
+          style: draftStyle,
+          tone: draftTone,
+          perspective: draftPerspective,
+          setting: result.setting || draftSetting,
+          chapterLength: draftChapterLength,
+          characters: result.characters?.length ? result.characters : parseCharactersText(draftCharactersText),
+          chapters: nextChapters,
+        });
+      }
+
+      setDraftTitle(result.title || draftTitle);
+      setSelectedChapterIdx(0);
+      setTab('outline');
+      notify(`Outline created with ${nextChapters.length} chapters using ${result.providerMeta.model}.`, 'success');
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        notify('Outline generation cancelled.', 'info');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Outline generation failed.';
+        setModelErrorBanner(msg);
+        notify(msg, 'error');
+      }
+    } finally {
+      setGeneratingOutline(false);
+    }
+  };
+
+  const generateSingleChapter = async (
+    targetIdx: number,
+    options: { skipConfirm?: boolean; signal?: AbortSignal } = {},
+  ): Promise<boolean> => {
+    if (!project) return false;
+    const ch = chapters[targetIdx];
+    if (!ch) return false;
+
+    const validated = validateSelectedModel();
+    if (!validated) return false;
+
+    if (!options.skipConfirm && countBookWords(ch.content || '') >= 30) {
+      const ok = await confirm({
+        title: `Replace "${ch.title}" content?`,
+        message: 'Generating this chapter will replace its current written text. You can cancel to keep your edits.',
+        confirmLabel: 'Replace & Generate',
+        destructive: true,
+      });
+      if (!ok) return false;
+    }
+
+    setGeneratingChapterId(ch.id);
+    setModelErrorBanner(null);
+
+    try {
+      const previousSummaries = chapters
+        .slice(0, targetIdx)
+        .filter((prev) => prev.summary.trim() || prev.content.trim())
+        .map((prev) => ({
+          chapterNumber: prev.chapterNumber,
+          title: prev.title,
+          summary: (prev.summary || prev.content.slice(0, 260)).slice(0, 750),
+        }));
+
+      const res = await apiRequest<{
+        chapterTitle: string;
+        content: string;
+        summary: string;
+        imagePrompt: string;
+        providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+        quota?: QuotaSnapshot;
+      }>('/api/ai/book/chapter', {
+        method: 'POST',
+        signal: options.signal,
+        body: {
+          bookTitle: project.title,
+          subtitle: meta.subtitle || undefined,
+          bookDescription: project.summary || undefined,
+          genre: meta.genre || draftGenre,
+          audience: project.audience || draftAudience,
+          language: project.language || draftLanguage,
+          style: project.style || draftStyle,
+          tone: project.tone || draftTone,
+          perspective: meta.perspective || draftPerspective,
+          setting: meta.setting || undefined,
+          characters: (project.characters || []).slice(0, 12),
+          totalChapters: chapters.length,
+          chapterNumber: ch.chapterNumber,
+          chapterTitle: ch.title,
+          chapterSummary: ch.summary,
+          keyEvents: ch.keyEvents || undefined,
+          previousSummaries,
+          targetWords: CHAPTER_TARGET_WORDS[meta.chapterLength || 'Medium'],
+          additionalNotes: ch.authorNotes || undefined,
+          provider: validated.provider,
+          model: validated.model,
+        },
+      });
+
+      updateQuotaSnapshot(res.quota);
+      persistBookUpdate(
+        ({ chapters: curr, meta: currMeta }) => ({
+          chapters: curr.map((item) =>
+            item.id === ch.id
+              ? {
+                  ...item,
+                  title: res.chapterTitle || item.title,
+                  content: res.content,
+                  summary: res.summary || item.summary,
+                  imagePrompt: item.imagePrompt || res.imagePrompt || '',
+                }
+              : item,
+          ),
+          meta: {
+            ...currMeta,
+            selectedProvider: res.providerMeta.provider,
+            selectedModel: res.providerMeta.model,
+          },
+          providerMeta: res.providerMeta,
+        }),
+        true,
+      );
+      return true;
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        notify('Chapter generation cancelled.', 'info');
+      } else {
+        const msg = err instanceof Error ? err.message : 'Chapter generation failed.';
+        setModelErrorBanner(msg);
+        notify(msg, 'error');
+      }
+      return false;
+    } finally {
+      setGeneratingChapterId(null);
+    }
+  };
+
+  const handleBatchGenerateRemaining = async () => {
     if (!project) return;
-    if (pages.length >= 12) {
-      notify('Cloud-synced books support up to 12 pages per book.', 'info');
+    const remaining = chapters
+      .map((ch, idx) => ({ ch, idx }))
+      .filter(({ ch }) => countBookWords(ch.content || '') < 30);
+
+    if (remaining.length === 0) {
+      notify('All chapters already have content.', 'info');
       return;
     }
-    const nextIdx = pages.length;
-    updatePages((curr) => [...curr, createBlankBookPage(curr.length + 1)]);
-    setSelectedPageIdx(nextIdx);
+
+    const validated = validateSelectedModel();
+    if (!validated) return;
+
+    batchCancelRef.current = false;
+    abortTextRef.current?.abort();
+    const ctrl = new AbortController();
+    abortTextRef.current = ctrl;
+
+    let completed = 0;
+    for (const item of remaining) {
+      if (batchCancelRef.current) break;
+      setSelectedChapterIdx(item.idx);
+      setBatchProgress({
+        current: completed + 1,
+        total: remaining.length,
+        label: item.ch.title,
+      });
+      const ok = await generateSingleChapter(item.idx, { skipConfirm: true, signal: ctrl.signal });
+      if (!ok) {
+        // Per user preference: stop cleanly with clear error and let user switch model
+        break;
+      }
+      completed += 1;
+    }
+
+    setBatchProgress(null);
+    if (completed > 0) {
+      notify(
+        batchCancelRef.current
+          ? `Stopped after saving ${completed} chapter(s).`
+          : `Generated & saved ${completed} chapter(s).`,
+        'success',
+      );
+    }
   };
 
-  const handleDuplicatePage = (idx: number) => {
-    if (pages.length >= 12) {
-      notify('Maximum 12 pages per book.', 'info');
+  const handleRunAssist = async (action: BookAssistAction, selectedText: string) => {
+    if (!activeChapter || !project) return;
+    const validated = validateSelectedModel();
+    if (!validated) return;
+    const input = selectedText.trim() || activeChapter.content.trim();
+    if (!input) {
+      notify('Write or select some chapter text first.', 'info');
       return;
     }
-    const src = pages[idx];
-    if (!src) return;
-    updatePages((curr) => {
-      const copy: ComicPage = {
-        ...src,
-        id: `page_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        title: `${src.title || `Page ${src.pageNumber}`} (Copy)`,
-      };
-      const next = [...curr];
-      next.splice(idx + 1, 0, copy);
-      return next;
-    });
-    setSelectedPageIdx(idx + 1);
-  };
 
-  const handleMovePage = (idx: number, dir: -1 | 1) => {
-    const target = idx + dir;
-    if (target < 0 || target >= pages.length) return;
-    updatePages((curr) => {
-      const next = [...curr];
-      const [moved] = next.splice(idx, 1);
-      next.splice(target, 0, moved);
-      return next;
-    });
-    setSelectedPageIdx(target);
-  };
+    setAssisting(true);
+    setRightOpen(true);
+    setModelErrorBanner(null);
 
-  const handleDeletePage = (idx: number) => {
-    if (pages.length <= 1) {
-      notify('A book must keep at least 1 page.', 'info');
-      return;
+    try {
+      const res = await apiRequest<{
+        text: string;
+        providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+        quota?: QuotaSnapshot;
+      }>('/api/ai/book/assist', {
+        method: 'POST',
+        body: {
+          action,
+          text: input.slice(0, 12000),
+          context: `Book: ${project.title}. Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}. ${activeChapter.summary}`.slice(
+            0,
+            2000,
+          ),
+          language: project.language || draftLanguage,
+          tone: project.tone || draftTone,
+          style: project.style || draftStyle,
+          provider: validated.provider,
+          model: validated.model,
+        },
+      });
+      updateQuotaSnapshot(res.quota);
+      setAssistResult({ action, text: res.text, originalSelection: input });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Writing assistant failed.';
+      setModelErrorBanner(msg);
+      notify(msg, 'error');
+    } finally {
+      setAssisting(false);
     }
-    updatePages((curr) => curr.filter((_, i) => i !== idx));
-    setSelectedPageIdx(Math.max(0, idx - 1));
   };
 
-  const handleGeneratePageArt = async (
-    page: ComicPage,
+  const applyAssistSuggestion = (mode: 'append' | 'replace_selection' | 'save_summary') => {
+    if (!assistResult || !activeChapter) return;
+    if (mode === 'save_summary') {
+      updateChapters(
+        (curr) =>
+          curr.map((c) => (c.id === activeChapter.id ? { ...c, summary: assistResult.text } : c)),
+        true,
+      );
+      notify('Saved summary to chapter notes.', 'success');
+    } else if (mode === 'append') {
+      updateChapters((curr) =>
+        curr.map((c) =>
+          c.id === activeChapter.id
+            ? { ...c, content: `${c.content.trim()}\n\n${assistResult.text}`.trim() }
+            : c,
+        ),
+      );
+      notify('Appended suggestion to chapter.', 'success');
+    } else {
+      updateChapters((curr) =>
+        curr.map((c) => {
+          if (c.id !== activeChapter.id) return c;
+          if (assistResult.originalSelection && c.content.includes(assistResult.originalSelection)) {
+            return {
+              ...c,
+              content: c.content.replace(assistResult.originalSelection, assistResult.text),
+            };
+          }
+          return { ...c, content: assistResult.text };
+        }),
+      );
+      notify('Replaced selected text with suggestion.', 'success');
+    }
+    setAssistResult(null);
+  };
+
+  const handleGenerateArtwork = async (
+    target: 'cover' | BookChapter,
     overrideConfig?: AiHordeSuggestedConfig,
   ) => {
     if (!project) return;
-    const prompt = (page.imagePrompt || page.title || page.bodyText || project.title).trim().slice(0, 350);
+    const isCover = target === 'cover';
+    const targetKey = isCover ? 'cover' : target.id;
+    const promptBase = isCover
+      ? `Book cover illustration for "${project.title}". ${meta.subtitle || project.summary || ''}`
+      : target.imagePrompt || `${project.title} — ${target.title}. ${target.summary || ''}`;
+    const prompt = promptBase.trim().slice(0, 380);
     if (!prompt) {
-      notify('Add an image prompt or page title first.', 'error');
+      notify('Add an illustration prompt first.', 'error');
       return;
     }
-    abortRef.current?.abort();
+
+    abortArtRef.current?.abort();
     const ctrl = new AbortController();
-    abortRef.current = ctrl;
+    abortArtRef.current = ctrl;
     setArtRecovery(null);
-    setGeneratingArtPageId(page.id);
-    setArtProgress({
-      phase: 'submitting',
-      queuePosition: null,
-      waitTimeSec: null,
-      isPossible: true,
-      message: 'Sending artwork request to AI Horde...',
-    });
+    setGeneratingArtTarget(targetKey);
+
     try {
-      const defaultAspect = page.bookLayout === 'split' ? '3:4' : '4:3';
-      const res = await generateImageWithAiHorde({
-        prompt: `${prompt}, ${project.style || 'children book illustration'} style, clean detailed illustration`,
-        style: project.style || 'Editorial',
-        aspectRatio: overrideConfig?.aspectRatio || defaultAspect,
-        ...(overrideConfig ? { width: overrideConfig.width, height: overrideConfig.height } : {}),
-        model: overrideConfig?.model || 'auto',
-        steps: overrideConfig?.steps ?? FREE_DEFAULT_STEPS,
-        samplerName: overrideConfig?.samplerName ?? FREE_DEFAULT_SAMPLER,
-        allowDowngrade: overrideConfig?.allowDowngrade ?? true,
-        signal: ctrl.signal,
-        onProgress: (p) => setArtProgress(p),
-      });
-      const assetId = `book_img_${project.id}_${Date.now()}`;
+      let finalDataUrl: string;
+      let finalMime = 'image/webp';
+      let modelLabel = 'AI Horde';
+
+      if (artEngine === 'cloudflare') {
+        if (!cloudflareVault?.verified) {
+          throw new Error('Connect a Cloudflare Workers AI API key in Settings / Vault before using Cloudflare.');
+        }
+        const cfModel = cloudflareModels[0]?.id || '@cf/stabilityai/stable-diffusion-xl-base-1.0';
+        setArtProgress({
+          phase: 'generating',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: true,
+          message: 'Generating via Cloudflare Workers AI...',
+        });
+        const cfRes = await apiRequest<{
+          dataUrl: string;
+          mimeType: string;
+          model: string;
+          quota?: QuotaSnapshot;
+        }>('/api/ai/image', {
+          method: 'POST',
+          signal: ctrl.signal,
+          body: {
+            prompt: `${prompt}, ${project.style || 'book illustration'} style`,
+            style: project.style || 'Editorial Illustration',
+            aspectRatio: isCover ? '3:4' : '4:3',
+            provider: 'cloudflare',
+            model: cfModel,
+          },
+        });
+        updateQuotaSnapshot(cfRes.quota);
+        finalDataUrl = cfRes.dataUrl;
+        finalMime = cfRes.mimeType || 'image/png';
+        modelLabel = cfRes.model || 'Cloudflare AI';
+      } else {
+        setArtProgress({
+          phase: 'submitting',
+          queuePosition: null,
+          waitTimeSec: null,
+          isPossible: true,
+          message: 'Submitting artwork request to free AI Horde...',
+        });
+        const res = await generateImageWithAiHorde({
+          prompt: `${prompt}, ${project.style || 'editorial book illustration'} style, clean detailed art`,
+          style: project.style || 'Editorial',
+          aspectRatio: overrideConfig?.aspectRatio || (isCover ? '3:4' : '4:3'),
+          ...(overrideConfig ? { width: overrideConfig.width, height: overrideConfig.height } : {}),
+          model: overrideConfig?.model || 'auto',
+          steps: overrideConfig?.steps ?? FREE_DEFAULT_STEPS,
+          samplerName: overrideConfig?.samplerName ?? FREE_DEFAULT_SAMPLER,
+          allowDowngrade: overrideConfig?.allowDowngrade ?? true,
+          signal: ctrl.signal,
+          onProgress: (p) => setArtProgress(p),
+        });
+        finalDataUrl = res.dataUrl;
+        finalMime = res.mimeType || 'image/webp';
+        modelLabel = res.model;
+      }
+
+      const assetId = `book_art_${project.id}_${Date.now()}`;
       await saveMediaAsset({
         id: assetId,
         projectId: project.id,
         kind: 'image',
-        mimeType: res.mimeType || 'image/webp',
-        dataUrl: res.dataUrl,
-        name: `${page.title || `Page ${page.pageNumber}`}.webp`,
+        mimeType: finalMime,
+        dataUrl: finalDataUrl,
+        name: isCover ? 'cover.webp' : `${target.title}.webp`,
         createdAt: new Date().toISOString(),
       });
-      setMediaMap((prev) => new Map(prev).set(assetId, res.dataUrl));
-      updatePages((curr) =>
-        curr.map((p) =>
-          p.id === page.id ? { ...p, mediaAssetId: assetId, imageAttribution: undefined } : p,
-        ),
-      );
+      setMediaMap((prev) => new Map(prev).set(assetId, finalDataUrl));
+
+      if (isCover) {
+        updateMeta({ coverMediaAssetId: assetId, coverAttribution: undefined }, true);
+      } else {
+        updateChapters(
+          (curr) =>
+            curr.map((c) =>
+              c.id === target.id ? { ...c, mediaAssetId: assetId, imageAttribution: undefined } : c,
+            ),
+          true,
+        );
+      }
       setArtProgress({
         phase: 'completed',
         queuePosition: 0,
         waitTimeSec: 0,
         isPossible: true,
-        message: `Completed (${res.model})`,
+        message: `Completed (${modelLabel})`,
       });
-      notify(`Artwork generated for ${page.title || `Page ${page.pageNumber}`}.`, 'success');
+      notify(`Artwork ready (${modelLabel}).`, 'success');
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
-        setArtProgress({
-          phase: 'cancelled',
-          queuePosition: null,
-          waitTimeSec: null,
-          isPossible: true,
-          message: 'Artwork generation cancelled.',
-        });
         notify('Artwork generation cancelled.', 'info');
-      } else if (err instanceof AiHordeClientError) {
-        const isUnavailable = err.code === 'NO_WORKERS';
-        if (err.suggestedConfig) {
-          setArtRecovery({
-            pageId: page.id,
-            message: err.message,
-            code: err.code,
-            requiredKudos: err.requiredKudos,
-            suggestedConfig: err.suggestedConfig,
-          });
-        }
-        setArtProgress({
-          phase: isUnavailable ? 'unavailable' : 'failed',
-          queuePosition: null,
-          waitTimeSec: null,
-          isPossible: !isUnavailable,
+      } else if (err instanceof AiHordeClientError && err.suggestedConfig) {
+        setArtRecovery({
+          target: targetKey,
           message: err.message,
+          code: err.code,
+          requiredKudos: err.requiredKudos,
+          suggestedConfig: err.suggestedConfig,
         });
         notify(err.message, 'error');
       } else {
-        const msg = err instanceof Error ? err.message : 'Artwork generation failed.';
-        setArtProgress({
-          phase: 'failed',
-          queuePosition: null,
-          waitTimeSec: null,
-          isPossible: true,
-          message: msg,
-        });
-        notify(msg, 'error');
+        notify(err instanceof Error ? err.message : 'Artwork generation failed.', 'error');
       }
     } finally {
-      setGeneratingArtPageId(null);
+      setGeneratingArtTarget(null);
     }
   };
 
-  const handleOpenImageUpload = (page: ComicPage, file: File) => {
-    setCropFile(file);
-    setCropTargetPageId(page.id);
-  };
-
-  const handleOpenExistingImageAdjust = async (page: ComicPage, src: string) => {
-    try {
-      const resp = await fetch(src);
-      const blob = await resp.blob();
-      const file = new File([blob], `${page.title || `page-${page.pageNumber}`}.png`, {
-        type: blob.type || 'image/png',
-      });
-      setCropFile(file);
-      setCropTargetPageId(page.id);
-    } catch {
-      notify('Could not open image for adjustment.', 'error');
+  const handleSelectStockImage = async (
+    target: 'cover' | string,
+    payload: SelectedStockImagePayload,
+  ) => {
+    if (!project) return;
+    const assetId = `book_stock_${project.id}_${Date.now()}`;
+    await saveMediaAsset({
+      id: assetId,
+      projectId: project.id,
+      kind: 'image',
+      mimeType: payload.mimeType || 'image/jpeg',
+      dataUrl: payload.imageUrl,
+      name: `${payload.item.provider}-${payload.item.externalId}.jpg`,
+      createdAt: new Date().toISOString(),
+    });
+    setMediaMap((prev) => new Map(prev).set(assetId, payload.imageUrl));
+    if (target === 'cover') {
+      updateMeta({ coverMediaAssetId: assetId, coverAttribution: payload.attribution }, true);
+    } else {
+      updateChapters(
+        (curr) =>
+          curr.map((c) =>
+            c.id === target
+              ? { ...c, mediaAssetId: assetId, imageAttribution: payload.attribution }
+              : c,
+          ),
+        true,
+      );
     }
+    setStockModalTarget(null);
+    notify(`Inserted ${payload.item.sourceName} image.`, 'success');
   };
 
-  const handleApplyCroppedImage = async (dataUrl: string, mimeType: string, name: string) => {
-    if (!project || !cropTargetPageId) return;
+  const handleApplyCrop = async (res: CroppedImageResult) => {
+    if (!project || !cropTarget) return;
     const assetId = `book_upload_${project.id}_${Date.now()}`;
     await saveMediaAsset({
       id: assetId,
       projectId: project.id,
       kind: 'image',
-      mimeType,
-      dataUrl,
-      name: name || 'book-page.png',
+      mimeType: res.mimeType,
+      dataUrl: res.dataUrl,
+      name: res.name || 'book-image.png',
       createdAt: new Date().toISOString(),
     });
-    setMediaMap((prev) => new Map(prev).set(assetId, dataUrl));
-    updatePages((curr) =>
-      curr.map((p) =>
-        p.id === cropTargetPageId ? { ...p, mediaAssetId: assetId, imageAttribution: undefined } : p,
-      ),
-    );
+    setMediaMap((prev) => new Map(prev).set(assetId, res.dataUrl));
+    if (cropTarget === 'cover') {
+      updateMeta({ coverMediaAssetId: assetId, coverAttribution: undefined }, true);
+    } else {
+      updateChapters(
+        (curr) =>
+          curr.map((c) =>
+            c.id === cropTarget
+              ? { ...c, mediaAssetId: assetId, imageAttribution: undefined }
+              : c,
+          ),
+        true,
+      );
+    }
     setCropFile(null);
-    setCropTargetPageId(null);
-    notify('Image applied to book page.', 'success');
+    setCropTarget(null);
+    notify('Image applied.', 'success');
   };
 
-  const handleExport = async (format: 'pdf' | 'docx') => {
+  const handleOpenAdjustExisting = async (target: 'cover' | string, src: string) => {
+    try {
+      const resp = await fetch(src);
+      const blob = await resp.blob();
+      setCropFile(new File([blob], 'book-image.png', { type: blob.type || 'image/png' }));
+      setCropTarget(target);
+    } catch {
+      notify('Could not open image for cropping (external host may restrict canvas editing).', 'error');
+    }
+  };
+
+  const handleExport = async (format: 'pdf' | 'print' | 'docx' | 'epub') => {
     if (!project) return;
     setExporting(format);
     try {
       if (format === 'pdf') {
-        await exportIllustratedBookPdf(project, mediaMap);
+        await exportBookPdf(project, chapters, meta, mediaMap, { printFriendly: false });
+      } else if (format === 'print') {
+        await exportBookPdf(project, chapters, meta, mediaMap, { printFriendly: true });
+      } else if (format === 'docx') {
+        await exportBookDocx(project, chapters, meta, mediaMap);
       } else {
-        await exportIllustratedBookDocx(project, mediaMap);
+        await exportBookEpub(project, chapters, meta, mediaMap);
       }
-      notify(`Illustrated book exported as ${format.toUpperCase()}.`, 'success');
+      notify(
+        `Exported ${format === 'print' ? 'print-friendly PDF' : format.toUpperCase()} successfully.`,
+        'success',
+      );
     } catch (err) {
-      notify(err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`, 'error');
+      notify(err instanceof Error ? err.message : `Export failed (${format}).`, 'error');
     } finally {
       setExporting(null);
     }
   };
 
-  const handleDeleteCurrentBook = async () => {
+  const handleAddChapter = () => {
+    if (!project) return;
+    if (chapters.length >= BOOK_MAX_CHAPTERS) {
+      notify(`Books support up to ${BOOK_MAX_CHAPTERS} chapters.`, 'info');
+      return;
+    }
+    const idx = chapters.length;
+    updateChapters((curr) => [...curr, createBlankChapter(curr.length + 1)]);
+    setSelectedChapterIdx(idx);
+  };
+
+  const handleMoveChapter = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= chapters.length) return;
+    updateChapters((curr) => {
+      const next = [...curr];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+    setSelectedChapterIdx(target);
+  };
+
+  const handleDeleteChapter = (idx: number) => {
+    if (chapters.length <= 1) {
+      notify('A book must keep at least 1 chapter.', 'info');
+      return;
+    }
+    updateChapters((curr) => curr.filter((_, i) => i !== idx));
+    setSelectedChapterIdx(Math.max(0, idx - 1));
+  };
+
+  const handleRenameSubmit = async () => {
+    if (!project || !renameDraft.trim()) return;
+    await renameProject(project.id, renameDraft.trim());
+    setRenamingOpen(false);
+  };
+
+  const handleDeleteBook = async () => {
     if (!project) return;
     const ok = await confirm({
       title: 'Delete this book?',
-      message: `"${project.title}" will be deleted from your Book workspace. Video and Music projects are untouched.`,
+      message: `"${project.title}" will be deleted from your Book Studio. Video and Music projects are untouched.`,
       confirmLabel: 'Delete Book',
       destructive: true,
     });
     if (ok) await removeProject(project.id);
   };
 
-  const renderPageCardPreview = (page: ComicPage) => {
-    const imgUrl = page.mediaAssetId ? mediaMap.get(page.mediaAssetId) : undefined;
-    const layout = page.bookLayout || 'image_top';
+  const currentPageSizeSpec = BOOK_PAGE_SIZES[meta.layout.pageSize] || BOOK_PAGE_SIZES['6x9'];
+
+  const renderStockQueryForTarget = (target: 'cover' | string | null): string => {
+    if (!target || !project) return '';
+    if (target === 'cover') {
+      return extractVisualSearchQuery(
+        {
+          title: project.title,
+          description: meta.subtitle || project.summary || '',
+          imagePrompt: meta.setting || '',
+        },
+        stockQueryVariant,
+      );
+    }
+    const ch = chapters.find((c) => c.id === target);
+    if (!ch) return '';
+    return extractVisualSearchQuery(
+      {
+        title: ch.title,
+        imagePrompt: ch.imagePrompt,
+        description: ch.summary,
+        narration: ch.content,
+      },
+      stockQueryVariant,
+    );
+  };
+
+  const renderModelStatusBadge = () => {
+    if (!activeModelMeta) return null;
+    if (activeModelMeta.requiresUserKey && !activeProviderVault?.verified) {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold">
+          Key needed
+        </span>
+      );
+    }
+    if (activeProviderVault?.verified) {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
+          <CheckCircle2 className="w-3 h-3" /> Connected
+        </span>
+      );
+    }
     return (
-      <div className="bg-white text-slate-900 rounded-lg border border-slate-200 shadow-sm aspect-[3/4] p-6 sm:p-8 flex flex-col justify-between overflow-hidden">
-        {layout === 'cover' ? (
-          <div className="flex-1 flex flex-col items-center justify-center text-center gap-4">
-            <h3 className="text-xl sm:text-2xl font-bold font-display text-slate-900">
-              {page.title || project?.title || 'Untitled Book'}
-            </h3>
-            {page.caption && <p className="text-xs text-slate-500">{page.caption}</p>}
-            {imgUrl && (
-              <img
-                src={imgUrl}
-                alt={page.title || 'Cover'}
-                referrerPolicy="no-referrer"
-                className="max-h-56 w-auto rounded-md object-contain"
-              />
-            )}
-            {page.bodyText && (
-              <p className="text-xs text-slate-600 max-w-xs leading-relaxed line-clamp-4">
-                {page.bodyText}
-              </p>
-            )}
-          </div>
-        ) : layout === 'full_image' ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center">
-            {imgUrl ? (
-              <img
-                src={imgUrl}
-                alt={page.title || 'Illustration'}
-                referrerPolicy="no-referrer"
-                className="w-full max-h-[75%] rounded-md object-contain"
-              />
-            ) : (
-              <div className="w-full h-56 rounded-md bg-slate-100 flex items-center justify-center text-xs text-slate-400">
-                No image yet
-              </div>
-            )}
-            {page.title && <h4 className="text-sm font-semibold text-slate-900">{page.title}</h4>}
-            {(page.caption || page.bodyText) && (
-              <p className="text-xs italic text-slate-600 line-clamp-2">{page.caption || page.bodyText}</p>
-            )}
-          </div>
-        ) : layout === 'split' ? (
-          <div className="flex-1 flex flex-col gap-3 min-h-0">
-            <h4 className="text-base font-bold font-display text-slate-900">{page.title}</h4>
-            <div className="flex-1 grid grid-cols-2 gap-3 min-h-0">
-              <div className="rounded bg-slate-100 overflow-hidden flex items-center justify-center">
-                {imgUrl ? (
-                  <img
-                    src={imgUrl}
-                    alt={page.title || 'Page art'}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <ImageIcon className="w-5 h-5 text-slate-400" />
-                )}
-              </div>
-              <div className="text-xs text-slate-700 leading-relaxed whitespace-pre-wrap overflow-y-auto">
-                {page.bodyText || page.caption || 'Add story text...'}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="flex-1 flex flex-col gap-3 min-h-0">
-            <h4 className="text-base font-bold font-display text-slate-900">{page.title}</h4>
-            {layout !== 'full_text' && imgUrl && (
-              <img
-                src={imgUrl}
-                alt={page.title || 'Page art'}
-                referrerPolicy="no-referrer"
-                className="w-full max-h-48 rounded-md object-cover"
-              />
-            )}
-            {page.caption && <p className="text-[11px] italic text-slate-500">{page.caption}</p>}
-            <div className="text-xs text-slate-700 leading-relaxed whitespace-pre-wrap overflow-y-auto">
-              {page.bodyText || 'Add text for this page...'}
-            </div>
-          </div>
-        )}
-        <div className="pt-3 text-center text-[10px] font-mono-num text-slate-400">
-          {page.pageNumber} / {pages.length}
-        </div>
-      </div>
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold">
+        Ready
+      </span>
     );
   };
 
   return (
     <StudioLayout title="Book" domain="book" hideWorkflowBar>
-      <div className="space-y-6">
-        {/* Independent Book Workspace Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#242B3D]">
-          <div>
-            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              Book Studio
-            </h1>
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-              Independent workspace for illustrated books. Changes here never affect Video or Music projects.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {bookProjects.length > 0 && (
-              <select
-                value={project?.id || ''}
-                onChange={(e) => {
-                  const found = bookProjects.find((b) => b.id === e.target.value);
-                  if (found) setActiveProjectForDomain('book', found);
-                }}
-                aria-label="Select book project"
-                className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-900 dark:text-slate-100 max-w-[200px]"
-              >
-                {bookProjects.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.title}
-                  </option>
-                ))}
-              </select>
-            )}
+      <div className="space-y-4">
+        {/* Top Studio Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#242B3D]">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => void handleCreateBlankBook()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white whitespace-nowrap"
+              onClick={() => setLeftOpen((v) => !v)}
+              title={leftOpen ? 'Hide chapters sidebar' : 'Show chapters sidebar'}
+              className="p-2 rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
             >
-              <Plus className="w-3.5 h-3.5" />
-              New Book
+              {leftOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
             </button>
+            <div className="min-w-0">
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                {project ? project.title : 'Book Studio'}
+              </h1>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>{chapters.length} / {BOOK_MAX_CHAPTERS} chapters</span>
+                <span>·</span>
+                <span className="font-mono-num">{stats.totalWords.toLocaleString()} words</span>
+                <span>·</span>
+                <span className="font-mono-num">~{stats.estimatedPages} pp ({currentPageSizeSpec.shortLabel})</span>
+                {activeModelMeta && (
+                  <>
+                    <span>·</span>
+                    <span className="truncate max-w-[180px] text-indigo-600 dark:text-indigo-400 font-medium">
+                      {activeModelMeta.label}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Compact Tab Navigation */}
+            <div className="inline-flex items-center gap-0.5 p-1 rounded-lg bg-slate-100 dark:bg-[#10141F] border border-slate-200 dark:border-[#242B3D]">
+              {(
+                [
+                  { id: 'setup', label: 'Setup', icon: BookOpen },
+                  { id: 'outline', label: 'Outline', icon: ListTree },
+                  { id: 'write', label: 'Write', icon: PenTool },
+                  { id: 'export', label: 'Layout & Export', icon: Layout },
+                ] as const
+              ).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
+                    tab === id
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              ))}
+            </div>
+
             {project && (
               <button
                 type="button"
-                onClick={() => void handleDeleteCurrentBook()}
-                aria-label="Delete book"
-                className="p-2 rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-500 hover:text-rose-500 hover:bg-rose-500/10"
+                onClick={() => void saveNow(undefined, project.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
               >
-                <Trash2 className="w-4 h-4" />
+                {savingState === 'saving' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                ) : savingState === 'saved' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{savingState === 'saving' ? 'Saving' : savingState === 'saved' ? 'Saved' : 'Save'}</span>
               </button>
             )}
-          </div>
-        </div>
 
-        {/* Dedicated 3-Step Book Flow Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#10141F] border border-slate-200 dark:border-[#242B3D]">
-            {(
-              [
-                { id: 'story', label: '1. Story & Import' },
-                { id: 'pages', label: `2. Pages & Visuals (${pages.length})` },
-                { id: 'preview', label: '3. Preview & Export' },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setStep(t.id)}
-                className={`px-3.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
-                  step === t.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-          {project && (
-            <div className="flex items-center gap-2 text-xs">
-              <button
-                type="button"
-                disabled={exporting !== null}
-                onClick={() => void handleExport('pdf')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2232] disabled:opacity-50 whitespace-nowrap"
-              >
-                {exporting === 'pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                Export PDF
-              </button>
-              <button
-                type="button"
-                disabled={exporting !== null}
-                onClick={() => void handleExport('docx')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2232] disabled:opacity-50 whitespace-nowrap"
-              >
-                {exporting === 'docx' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                Export DOCX
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* STEP 1: Story & Document Import */}
-        {step === 'story' && (
-          <div className="grid lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleGenerateBookStory}
-              className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-6 space-y-4"
+            <button
+              type="button"
+              onClick={() => setRightOpen((v) => !v)}
+              title={rightOpen ? 'Hide AI assistant sidebar' : 'Show AI assistant sidebar'}
+              className="p-2 rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
             >
-              <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-indigo-500" />
-                Create Illustrated Book Story
-              </h2>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Book Idea or Summary
-                </label>
-                <textarea
-                  rows={4}
-                  required
-                  value={idea}
-                  onChange={(e) => setIdea(e.target.value)}
-                  placeholder="Describe the story, characters, or lesson you want turned into illustrated book pages..."
-                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100"
-                />
-              </div>
-              <div className="grid sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                    Visual Style
-                  </label>
-                  <select
-                    value={bookStyle}
-                    onChange={(e) => setBookStyle(e.target.value)}
-                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
-                  >
-                    <option>Children Illustrated</option>
-                    <option>Watercolor Storybook</option>
-                    <option>Editorial Sketch</option>
-                    <option>Minimalist Vector</option>
-                    <option>Comic Ink</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                    Audience
-                  </label>
-                  <select
-                    value={audience}
-                    onChange={(e) => setAudience(e.target.value)}
-                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
-                  >
-                    <option>Children (Ages 5–8)</option>
-                    <option>Middle Grade</option>
-                    <option>Young Adult</option>
-                    <option>Students & Educators</option>
-                    <option>General Readers</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                    Story Pages
-                  </label>
-                  <select
-                    value={pageTarget}
-                    onChange={(e) => setPageTarget(Number(e.target.value))}
-                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] font-mono-num"
-                  >
-                    {[3, 4, 5, 6, 8, 10].map((n) => (
-                      <option key={n} value={n}>
-                        {n} pages
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={generatingStory}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
-              >
-                {generatingStory ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookOpen className="w-4 h-4" />}
-                {generatingStory ? 'Generating Book...' : 'Generate Book & Pages'}
-              </button>
-            </form>
+              {rightOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
 
-            <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-6 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-indigo-500" />
-                  Import a Document into a Book
-                </h2>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Upload a PDF, DOCX, TXT, or image file to split its text into editable illustrated book pages automatically.
-                </p>
-                <label className="mt-2 flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] p-8 cursor-pointer hover:border-indigo-500/60 transition-colors">
-                  {extractingDoc ? (
-                    <Loader2 className="w-6 h-6 text-indigo-500 animate-spin" />
-                  ) : (
-                    <Upload className="w-6 h-6 text-slate-400" />
-                  )}
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                    {extractingDoc ? 'Extracting text...' : 'Choose PDF, DOCX, TXT, or Image'}
-                  </span>
-                  <input
-                    type="file"
-                    accept=".pdf,.docx,.txt,.md,image/*"
-                    className="sr-only"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) void handleImportDocument(f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
+        {/* Clear Model Failure Banner (Zero silent substitution) */}
+        {modelErrorBanner && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+              <div>
+                <p className="font-semibold">AI generation stopped — your work is safe</p>
+                <p className="opacity-90 mt-0.5">{modelErrorBanner}</p>
               </div>
-              {project && (
-                <button
-                  type="button"
-                  onClick={() => setStep('pages')}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
-                >
-                  Continue editing "{project.title}" <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setRightOpen(true);
+                  requestAnimationFrame(() =>
+                    modelSelectRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }),
+                  );
+                }}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-500"
+              >
+                Switch Model
+              </button>
+              <button
+                type="button"
+                onClick={() => setModelErrorBanner(null)}
+                aria-label="Dismiss error"
+                className="p-1 rounded hover:bg-rose-500/20"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           </div>
         )}
 
-        {/* STEP 2: Pages & Visuals */}
-        {step === 'pages' && (
-          <>
-            {!project ? (
-              <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-12 text-center space-y-3">
-                <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white">No book selected yet</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Create a new blank book or generate one from an idea in Step 1.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void handleCreateBlankBook()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
-                >
-                  <Plus className="w-4 h-4" /> Create Your First Book
-                </button>
+        {/* 3-Pane Studio Shell */}
+        <div className="flex flex-col lg:flex-row gap-4 items-start">
+          {/* LEFT SIDEBAR: Projects & Chapters */}
+          {leftOpen && (
+            <aside className="w-full lg:w-64 shrink-0 rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-3.5 space-y-4">
+              {/* Book Selector & Actions */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Your Books
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleApplyTemplate(BOOK_STARTER_TEMPLATES[BOOK_STARTER_TEMPLATES.length - 1])
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    <Plus className="w-3 h-3" /> New
+                  </button>
+                </div>
+
+                {bookProjects.length > 0 ? (
+                  <select
+                    value={project?.id || ''}
+                    onChange={(e) => {
+                      const found = bookProjects.find((b) => b.id === e.target.value);
+                      if (found) setActiveProjectForDomain('book', found);
+                    }}
+                    aria-label="Select book project"
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100"
+                  >
+                    {bookProjects.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.title}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">No books yet.</p>
+                )}
+
+                {project && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenameDraft(project.title);
+                        setRenamingOpen((v) => !v);
+                      }}
+                      className="flex-1 px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                    >
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      title="Duplicate book"
+                      onClick={() => void duplicateProject(project)}
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="Delete book"
+                      onClick={() => void handleDeleteBook()}
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] text-slate-500 hover:text-rose-500 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {renamingOpen && (
+                  <div className="flex gap-1">
+                    <input
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      aria-label="New book title"
+                      className="flex-1 px-2 py-1 text-xs rounded border border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#0B0F19]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleRenameSubmit()}
+                      className="px-2 py-1 text-xs font-semibold rounded bg-indigo-600 text-white"
+                    >
+                      OK
+                    </button>
+                  </div>
+                )}
               </div>
-            ) : (
-              <div className="grid lg:grid-cols-12 gap-5">
-                {/* Page List */}
-                <div className="lg:col-span-4 space-y-3">
+
+              {/* Chapters List (up to 40) */}
+              {project && (
+                <div className="space-y-2 border-t border-slate-200 dark:border-[#242B3D] pt-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      Pages ({pages.length} / 12)
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Chapters ({chapters.length}/{BOOK_MAX_CHAPTERS})
                     </span>
                     <button
                       type="button"
-                      onClick={handleAddPage}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-md bg-indigo-600 text-white hover:bg-indigo-500"
+                      onClick={handleAddChapter}
+                      className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                     >
-                      <Plus className="w-3.5 h-3.5" /> Add Page
+                      <Plus className="w-3 h-3" /> Add
                     </button>
                   </div>
 
-                  <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
-                    {pages.map((p, idx) => {
-                      const imgUrl = p.mediaAssetId ? mediaMap.get(p.mediaAssetId) : undefined;
-                      const active = idx === selectedPageIdx;
+                  <div className="space-y-1 max-h-[460px] overflow-y-auto pr-0.5">
+                    {chapters.map((ch, idx) => {
+                      const wc = countBookWords(ch.content || '');
+                      const active = idx === selectedChapterIdx;
                       return (
                         <div
-                          key={p.id}
-                          onClick={() => setSelectedPageIdx(idx)}
-                          className={`rounded-xl border p-3 cursor-pointer transition-colors ${
+                          key={ch.id}
+                          onClick={() => {
+                            setSelectedChapterIdx(idx);
+                            if (tab === 'setup') setTab('write');
+                          }}
+                          className={`group rounded-lg px-2 py-1.5 cursor-pointer border transition-colors ${
                             active
-                              ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/10'
-                              : 'border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] hover:border-slate-300 dark:hover:border-slate-600'
+                              ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/15'
+                              : 'border-transparent hover:bg-slate-50 dark:hover:bg-[#1C2232]'
                           }`}
                         >
-                          <div className="flex items-center gap-3">
-                            <div className="w-12 h-14 rounded bg-slate-100 dark:bg-[#0B0F19] border border-slate-200 dark:border-[#242B3D] overflow-hidden shrink-0 flex items-center justify-center">
-                              {imgUrl ? (
-                                <img
-                                  src={imgUrl}
-                                  alt=""
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                <span className="text-[11px] font-mono-num text-slate-400">{p.pageNumber}</span>
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                                {p.title || `Page ${p.pageNumber}`}
-                              </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {p.bookLayout || 'image_top'}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                              {ch.chapterNumber}. {ch.title || `Chapter ${ch.chapterNumber}`}
+                            </span>
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                wc >= 50 ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                              }`}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span className="font-mono-num">
+                              {wc} w{ch.mediaAssetId ? ' · art' : ''}
+                            </span>
+                            <div
+                              className="hidden group-hover:flex items-center gap-0.5"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <button
                                 type="button"
-                                aria-label="Move page up"
                                 disabled={idx === 0}
-                                onClick={() => handleMovePage(idx, -1)}
-                                className="p-1 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white disabled:opacity-30"
+                                onClick={() => handleMoveChapter(idx, -1)}
+                                aria-label="Move chapter up"
+                                className="p-0.5 hover:text-indigo-500 disabled:opacity-30"
                               >
-                                <ArrowUp className="w-3.5 h-3.5" />
+                                <ArrowUp className="w-3 h-3" />
                               </button>
                               <button
                                 type="button"
-                                aria-label="Move page down"
-                                disabled={idx === pages.length - 1}
-                                onClick={() => handleMovePage(idx, 1)}
-                                className="p-1 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white disabled:opacity-30"
+                                disabled={idx === chapters.length - 1}
+                                onClick={() => handleMoveChapter(idx, 1)}
+                                aria-label="Move chapter down"
+                                className="p-0.5 hover:text-indigo-500 disabled:opacity-30"
                               >
-                                <ArrowDown className="w-3.5 h-3.5" />
+                                <ArrowDown className="w-3 h-3" />
                               </button>
                               <button
                                 type="button"
-                                aria-label="Duplicate page"
-                                onClick={() => handleDuplicatePage(idx)}
-                                className="p-1 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white"
+                                onClick={() => handleDeleteChapter(idx)}
+                                aria-label="Delete chapter"
+                                className="p-0.5 hover:text-rose-500"
                               >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label="Delete page"
-                                onClick={() => handleDeletePage(idx)}
-                                className="p-1 rounded text-slate-400 hover:text-rose-500"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Trash2 className="w-3 h-3" />
                               </button>
                             </div>
                           </div>
@@ -953,454 +1573,1475 @@ export function BookWorkspacePage() {
                     })}
                   </div>
                 </div>
+              )}
 
-                {/* Active Page Editor */}
-                {activePage && (
-                  <div className="lg:col-span-8 rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-5">
-                    <div className="grid sm:grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                          Book Title
+              {/* Quick Progress Summary */}
+              {project && (
+                <div className="border-t border-slate-200 dark:border-[#242B3D] pt-3 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
+                  <div className="flex justify-between">
+                    <span>Drafted chapters</span>
+                    <span className="font-mono-num text-slate-700 dark:text-slate-200">
+                      {stats.completedChapters}/{chapters.length}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Illustrated</span>
+                    <span className="font-mono-num text-slate-700 dark:text-slate-200">
+                      {stats.illustratedChapters}/{chapters.length}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </aside>
+          )}
+
+          {/* CENTER WORKSPACE */}
+          <main className="flex-1 min-w-0 w-full space-y-4">
+            {/* TAB 1: SETUP (Start a Book + Configuration) */}
+            {tab === 'setup' && (
+              <div className="space-y-4">
+                {/* Starter Templates */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Start From a Template or Upload Source Material
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Pick a preset structure, start blank, or import a PDF, DOCX, or TXT manuscript.
+                      </p>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] hover:border-indigo-500 cursor-pointer">
+                      {extractingDoc ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5 text-indigo-500" />
+                      )}
+                      {extractingDoc ? 'Importing...' : 'Upload PDF / DOCX / TXT'}
+                      <input
+                        type="file"
+                        accept=".pdf,.docx,.txt,.md"
+                        className="sr-only"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleImportDocument(f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                    {BOOK_STARTER_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => void handleApplyTemplate(tpl)}
+                        className="text-left p-3 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50/60 dark:bg-[#0B0F19] hover:border-indigo-500 transition-colors space-y-1"
+                      >
+                        <div className="text-xs font-semibold text-slate-900 dark:text-white">{tpl.name}</div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {tpl.genre} · {tpl.chapterCount} ch
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Book Concept & Configuration Form */}
+                <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-indigo-500" />
+                      Book Configuration
+                    </h2>
+                    {renderModelStatusBadge()}
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                        Book Title
+                      </label>
+                      <input
+                        value={draftTitle}
+                        onChange={(e) => setDraftTitle(e.target.value)}
+                        placeholder="e.g., The Lanterns of Sable Isle"
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                        Short Description / Tagline
+                      </label>
+                      <input
+                        value={draftDescription}
+                        onChange={(e) => setDraftDescription(e.target.value)}
+                        placeholder="One-sentence hook for readers..."
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                      Book Idea &amp; Premise
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={draftIdea}
+                      onChange={(e) => setDraftIdea(e.target.value)}
+                      placeholder="Describe the core plot, themes, or topics you want your book to explore..."
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                    />
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Genre</label>
+                      <select
+                        value={draftGenre}
+                        onChange={(e) => setDraftGenre(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      >
+                        {GENRE_OPTIONS.map((g) => (
+                          <option key={g}>{g}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Target Audience</label>
+                      <select
+                        value={draftAudience}
+                        onChange={(e) => setDraftAudience(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      >
+                        {AUDIENCE_OPTIONS.map((a) => (
+                          <option key={a}>{a}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Language</label>
+                      <select
+                        value={draftLanguage}
+                        onChange={(e) => setDraftLanguage(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      >
+                        {LANGUAGE_OPTIONS.map((l) => (
+                          <option key={l}>{l}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Perspective</label>
+                      <select
+                        value={draftPerspective}
+                        onChange={(e) => setDraftPerspective(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      >
+                        {PERSPECTIVE_OPTIONS.map((p) => (
+                          <option key={p}>{p}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Writing Style</label>
+                      <input
+                        value={draftStyle}
+                        onChange={(e) => setDraftStyle(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Tone</label>
+                      <input
+                        value={draftTone}
+                        onChange={(e) => setDraftTone(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                        Chapters (1–{BOOK_MAX_CHAPTERS})
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={BOOK_MAX_CHAPTERS}
+                        value={draftChapterCount}
+                        onChange={(e) =>
+                          setDraftChapterCount(
+                            Math.min(BOOK_MAX_CHAPTERS, Math.max(1, Number(e.target.value) || 1)),
+                          )
+                        }
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Chapter Length</label>
+                      <select
+                        value={draftChapterLength}
+                        onChange={(e) => setDraftChapterLength(e.target.value as BookChapterLength)}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      >
+                        <option value="Short">Short (~650 words)</option>
+                        <option value="Medium">Medium (~1,100 words)</option>
+                        <option value="Long">Long (~1,800 words)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                        Main Characters (one per line: Name: role/description)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={draftCharactersText}
+                        onChange={(e) => setDraftCharactersText(e.target.value)}
+                        placeholder="Clara Vance: Curious cartographer with a brass compass"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                        Setting &amp; World-Building
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={draftSetting}
+                        onChange={(e) => setDraftSetting(e.target.value)}
+                        placeholder="Time period, geography, mood, or rules of your world..."
+                        className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Primary AI Model Picker (Right inside Setup too!) */}
+                  <div className="pt-2 border-t border-slate-200 dark:border-[#242B3D]">
+                    <ModelSelectWithQuota
+                      label="AI Text Provider & Model for This Book"
+                      task="text"
+                      models={models}
+                      providers={providers}
+                      vaultStatuses={vaultStatuses}
+                      usageSnapshots={usageSnapshots}
+                      value={selectedModelKey}
+                      onChange={handleModelChange}
+                      onConnected={(status, quota) => {
+                        updateVaultStatus(status);
+                        updateQuotaSnapshot(quota);
+                      }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={generatingOutline}
+                      onClick={() => void handleGenerateOutline()}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                    >
+                      {generatingOutline ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Wand2 className="w-4 h-4" />
+                      )}
+                      {generatingOutline ? 'Generating Outline...' : 'Generate Book Outline'}
+                    </button>
+                    {generatingOutline && (
+                      <button
+                        type="button"
+                        onClick={() => abortTextRef.current?.abort()}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                      >
+                        <Square className="w-3 h-3" /> Cancel
+                      </button>
+                    )}
+                    {project && (
+                      <button
+                        type="button"
+                        onClick={() => setTab('write')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232] ml-auto"
+                      >
+                        Go to Chapter Editor <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: OUTLINE (Edit Structure & Chapters before drafting) */}
+            {tab === 'outline' && (
+              <div className="space-y-4">
+                {!project ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-12 text-center space-y-3">
+                    <ListTree className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-sm font-semibold text-slate-900 dark:text-white">No book outline yet</p>
+                    <p className="text-xs text-slate-500">Create a book or generate an outline from Setup.</p>
+                    <button
+                      type="button"
+                      onClick={() => setTab('setup')}
+                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+                    >
+                      Open Setup
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Book Overview &amp; Story Arc
+                        </h2>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={generatingOutline}
+                            onClick={() => void handleGenerateOutline()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                          >
+                            {generatingOutline ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                            )}
+                            Regenerate Outline
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTab('write')}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+                          >
+                            Start Writing <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Title</label>
+                          <input
+                            value={project.title}
+                            onChange={(e) => persistBookUpdate(() => ({ title: e.target.value }))}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Subtitle</label>
+                          <input
+                            value={meta.subtitle}
+                            onChange={(e) => updateMeta({ subtitle: e.target.value })}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="text-xs">
+                        <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                          Book Description
                         </label>
-                        <input
-                          value={project.title}
-                          onChange={(e) =>
-                            updateProjectById(project.id, (prev) => ({ ...prev, title: e.target.value }))
-                          }
-                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                        <textarea
+                          rows={2}
+                          value={project.summary}
+                          onChange={(e) => persistBookUpdate(() => ({ summary: e.target.value }))}
+                          className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
                         />
                       </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                          Page Heading
-                        </label>
-                        <input
-                          value={activePage.title || ''}
-                          onChange={(e) =>
-                            updatePages((curr) =>
-                              curr.map((p) => (p.id === activePage.id ? { ...p, title: e.target.value } : p)),
-                            )
-                          }
-                          className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
-                        />
+
+                      <div className="grid sm:grid-cols-3 gap-3 text-xs">
+                        <div>
+                          <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Beginning</label>
+                          <textarea
+                            rows={2}
+                            value={project.beginning || ''}
+                            onChange={(e) => persistBookUpdate(() => ({ beginning: e.target.value }))}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Middle</label>
+                          <textarea
+                            rows={2}
+                            value={meta.middleArc}
+                            onChange={(e) => updateMeta({ middleArc: e.target.value })}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">Ending</label>
+                          <textarea
+                            rows={2}
+                            value={meta.bookEndingText}
+                            onChange={(e) => updateMeta({ bookEndingText: e.target.value })}
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
                       </div>
                     </div>
 
-                    {/* Layout Picker */}
-                    <div>
-                      <span className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
-                        Page Layout
-                      </span>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                        {PAGE_LAYOUTS.map((l) => (
-                          <button
-                            key={l.id}
-                            type="button"
-                            onClick={() =>
-                              updatePages((curr) =>
-                                curr.map((p) => (p.id === activePage.id ? { ...p, bookLayout: l.id } : p)),
-                              )
-                            }
-                            className={`px-2.5 py-2 rounded-lg border text-xs font-medium text-center transition-colors ${
-                              (activePage.bookLayout || 'image_top') === l.id
-                                ? 'border-indigo-500 bg-indigo-600 text-white'
-                                : 'border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-700 dark:text-slate-300 hover:border-indigo-400'
-                            }`}
+                    {/* Editable Chapter Plan */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Table of Contents &amp; Chapter Plan ({chapters.length} / {BOOK_MAX_CHAPTERS})
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={handleAddChapter}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> Add Chapter
+                        </button>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        {chapters.map((ch, idx) => (
+                          <div
+                            key={ch.id}
+                            className="rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50/50 dark:bg-[#0B0F19] p-3.5 space-y-2"
                           >
-                            {l.label}
-                          </button>
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-mono-num font-bold text-indigo-600 dark:text-indigo-400 w-7 shrink-0">
+                                {ch.chapterNumber}.
+                              </span>
+                              <input
+                                value={ch.title}
+                                onChange={(e) =>
+                                  updateChapters((curr) =>
+                                    curr.map((c) => (c.id === ch.id ? { ...c, title: e.target.value } : c)),
+                                  )
+                                }
+                                placeholder="Chapter title"
+                                className="flex-1 px-2.5 py-1.5 text-xs font-semibold rounded border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925]"
+                              />
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoveChapter(idx, -1)}
+                                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-[#1C2232] disabled:opacity-30"
+                                aria-label="Move chapter up"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === chapters.length - 1}
+                                onClick={() => handleMoveChapter(idx, 1)}
+                                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-[#1C2232] disabled:opacity-30"
+                                aria-label="Move chapter down"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteChapter(idx)}
+                                className="p-1 rounded text-slate-400 hover:text-rose-500"
+                                aria-label="Delete chapter"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="grid sm:grid-cols-2 gap-2 pl-9 text-xs">
+                              <input
+                                value={ch.summary}
+                                onChange={(e) =>
+                                  updateChapters((curr) =>
+                                    curr.map((c) => (c.id === ch.id ? { ...c, summary: e.target.value } : c)),
+                                  )
+                                }
+                                placeholder="Chapter summary..."
+                                className="px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925]"
+                              />
+                              <input
+                                value={ch.keyEvents}
+                                onChange={(e) =>
+                                  updateChapters((curr) =>
+                                    curr.map((c) => (c.id === ch.id ? { ...c, keyEvents: e.target.value } : c)),
+                                  )
+                                }
+                                placeholder="Key events / beats..."
+                                className="px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925]"
+                              />
+                            </div>
+                          </div>
                         ))}
                       </div>
                     </div>
+                  </>
+                )}
+              </div>
+            )}
 
-                    {/* Artwork Area */}
-                    {activePage.bookLayout !== 'full_text' && (
-                      <div className="grid sm:grid-cols-12 gap-4 items-start">
-                        <div className="sm:col-span-5 aspect-[4/3] rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-100 dark:bg-[#0B0F19] overflow-hidden flex items-center justify-center relative">
-                          {activePage.mediaAssetId && mediaMap.get(activePage.mediaAssetId) ? (
-                            <img
-                              src={mediaMap.get(activePage.mediaAssetId)}
-                              alt={activePage.title || 'Page illustration'}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
+            {/* TAB 3: WRITE & ILLUSTRATE */}
+            {tab === 'write' && (
+              <div className="space-y-4">
+                {!project || !activeChapter ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-12 text-center space-y-3">
+                    <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-sm font-semibold text-slate-900 dark:text-white">No book open yet</p>
+                    <button
+                      type="button"
+                      onClick={() => setTab('setup')}
+                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white"
+                    >
+                      Start a Book
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* Active Chapter Header + Generation Controls */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                          <span className="text-xs font-mono-num font-bold px-2 py-1 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                            CH {activeChapter.chapterNumber}
+                          </span>
+                          <input
+                            value={activeChapter.title}
+                            onChange={(e) =>
+                              updateChapters((curr) =>
+                                curr.map((c) =>
+                                  c.id === activeChapter.id ? { ...c, title: e.target.value } : c,
+                                ),
+                              )
+                            }
+                            aria-label="Chapter title"
+                            className="flex-1 text-base font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none border-b border-transparent focus:border-indigo-500 pb-0.5"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={generatingChapterId !== null || batchProgress !== null}
+                            onClick={() => void generateSingleChapter(selectedChapterIdx)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                          >
+                            {generatingChapterId === activeChapter.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            {countBookWords(activeChapter.content) >= 30
+                              ? 'Regenerate Chapter'
+                              : 'Generate Chapter'}
+                          </button>
+
+                          {batchProgress ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                batchCancelRef.current = true;
+                                abortTextRef.current?.abort();
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                            >
+                              <Square className="w-3 h-3" /> Stop ({batchProgress.current}/{batchProgress.total})
+                            </button>
                           ) : (
-                            <div className="text-center text-xs text-slate-400 p-4">
-                              <ImageIcon className="w-6 h-6 mx-auto mb-1" />
-                              No page artwork yet
+                            <button
+                              type="button"
+                              disabled={generatingChapterId !== null}
+                              onClick={() => void handleBatchGenerateRemaining()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] disabled:opacity-50"
+                            >
+                              <Wand2 className="w-3.5 h-3.5 text-indigo-500" />
+                              Draft Remaining
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {batchProgress && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                            <span>Drafting {batchProgress.label}...</span>
+                            <span className="font-mono-num">
+                              {batchProgress.current} of {batchProgress.total}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-200 dark:bg-[#242B3D] overflow-hidden">
+                            <div
+                              className="h-full bg-indigo-600 transition-all"
+                              style={{
+                                width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Rich Text Editor */}
+                    <BookRichEditor
+                      value={activeChapter.content}
+                      onChange={(next) =>
+                        updateChapters((curr) =>
+                          curr.map((c) => (c.id === activeChapter.id ? { ...c, content: next } : c)),
+                        )
+                      }
+                      onAssist={(action, sel) => void handleRunAssist(action, sel)}
+                      assisting={assisting}
+                      fontFamily={meta.layout.fontFamily}
+                      countInBook={(needle, cs) => countOccurrencesInBook(chapters, needle, cs)}
+                      onFindReplaceAllInBook={(find, rep, cs) => {
+                        const res = replaceAllInBook(chapters, find, rep, cs);
+                        if (res.replacements > 0) updateChapters(() => res.chapters, true);
+                        return res.replacements;
+                      }}
+                    />
+
+                    {/* Chapter Illustration Panel (AI Horde + Cloudflare BYOK + Pixabay/Unsplash + Upload) */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                          <ImageIcon className="w-4 h-4 text-indigo-500" />
+                          Chapter Illustration
+                        </h3>
+                        <select
+                          aria-label="Illustration placement"
+                          value={activeChapter.imagePosition}
+                          onChange={(e) =>
+                            updateChapters((curr) =>
+                              curr.map((c) =>
+                                c.id === activeChapter.id
+                                  ? { ...c, imagePosition: e.target.value as BookImagePosition }
+                                  : c,
+                              ),
+                            )
+                          }
+                          className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                        >
+                          <option value="top">Top of chapter</option>
+                          <option value="bottom">Bottom of chapter</option>
+                          <option value="split">Header accent</option>
+                          <option value="full">Large feature art</option>
+                        </select>
+                      </div>
+
+                      <div className="grid sm:grid-cols-12 gap-4 items-start">
+                        <div className="sm:col-span-5 space-y-2">
+                          <div className="aspect-[4/3] rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-100 dark:bg-[#0B0F19] overflow-hidden flex items-center justify-center">
+                            {activeChapter.mediaAssetId && mediaMap.get(activeChapter.mediaAssetId) ? (
+                              <img
+                                src={mediaMap.get(activeChapter.mediaAssetId)}
+                                alt={activeChapter.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="text-center text-xs text-slate-400 p-4">
+                                <ImageIcon className="w-6 h-6 mx-auto mb-1 opacity-60" />
+                                No illustration yet
+                              </div>
+                            )}
+                          </div>
+                          {activeChapter.imageAttribution && (
+                            <StockImageAttributionBadge
+                              attribution={activeChapter.imageAttribution}
+                              compact
+                              onRefreshSearch={() => setStockModalTarget(activeChapter.id)}
+                            />
+                          )}
+                          {activeChapter.mediaAssetId && (
+                            <div className="flex items-center gap-2 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const src = activeChapter.mediaAssetId
+                                    ? mediaMap.get(activeChapter.mediaAssetId)
+                                    : undefined;
+                                  if (src) void handleOpenAdjustExisting(activeChapter.id, src);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                              >
+                                <Crop className="w-3 h-3" /> Crop
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateChapters(
+                                    (curr) =>
+                                      curr.map((c) =>
+                                        c.id === activeChapter.id
+                                          ? { ...c, mediaAssetId: undefined, imageAttribution: undefined }
+                                          : c,
+                                      ),
+                                    true,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-200 dark:border-[#242B3D] text-rose-600 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="w-3 h-3" /> Remove
+                              </button>
                             </div>
                           )}
                         </div>
-                        <div className="sm:col-span-7 space-y-2.5">
-                          <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-                            Illustration Prompt (AI Horde — Free)
-                          </label>
+
+                        <div className="sm:col-span-7 space-y-2.5 text-xs">
                           <textarea
                             rows={2}
-                            value={activePage.imagePrompt || ''}
+                            value={activeChapter.imagePrompt}
                             onChange={(e) =>
-                              updatePages((curr) =>
-                                curr.map((p) => (p.id === activePage.id ? { ...p, imagePrompt: e.target.value } : p)),
+                              updateChapters((curr) =>
+                                curr.map((c) =>
+                                  c.id === activeChapter.id ? { ...c, imagePrompt: e.target.value } : c,
+                                ),
                               )
                             }
-                            placeholder="Describe the scene or character illustration for this page..."
-                            className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            placeholder="Describe the scene or visual concept for this chapter..."
+                            className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
                           />
+                          <input
+                            value={activeChapter.imageCaption}
+                            onChange={(e) =>
+                              updateChapters((curr) =>
+                                curr.map((c) =>
+                                  c.id === activeChapter.id ? { ...c, imageCaption: e.target.value } : c,
+                                ),
+                              )
+                            }
+                            placeholder="Optional caption printed beneath the image..."
+                            className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+
                           <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              aria-label="AI Image Engine"
+                              value={artEngine}
+                              onChange={(e) => setArtEngine(e.target.value as 'aihorde' | 'cloudflare')}
+                              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            >
+                              <option value="aihorde">AI Horde (Free, no key)</option>
+                              <option value="cloudflare">
+                                Cloudflare Workers AI {cloudflareVault?.verified ? '(Connected)' : '(BYOK)'}
+                              </option>
+                            </select>
+
                             <button
                               type="button"
-                              disabled={generatingArtPageId === activePage.id}
-                              onClick={() => void handleGeneratePageArt(activePage)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
+                              disabled={generatingArtTarget === activeChapter.id}
+                              onClick={() => void handleGenerateArtwork(activeChapter)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold disabled:opacity-50"
                             >
-                              {generatingArtPageId === activePage.id ? (
+                              {generatingArtTarget === activeChapter.id ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
                                 <Sparkles className="w-3.5 h-3.5" />
                               )}
-                              Generate Free Art
+                              Generate Art
                             </button>
-                            {generatingArtPageId === activePage.id && (
-                              <button
-                                type="button"
-                                onClick={() => abortRef.current?.abort()}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400"
-                              >
-                                <X className="w-3 h-3" /> Cancel
-                              </button>
-                            )}
+
                             <button
                               type="button"
-                              onClick={() => {
-                                setStockQueryVariant(0);
-                                setStockPickerPageId(activePage.id);
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                              onClick={() => setStockModalTarget(activeChapter.id)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232]"
                             >
                               <Search className="w-3.5 h-3.5 text-indigo-500" />
                               Search Stock
                             </button>
-                            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232] cursor-pointer">
+
+                            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] cursor-pointer">
                               <Upload className="w-3.5 h-3.5" />
-                              Upload & Crop
+                              Upload
                               <input
                                 type="file"
-                                accept="image/*"
+                                accept="image/png,image/jpeg,image/webp"
                                 className="sr-only"
                                 onChange={(e) => {
                                   const f = e.target.files?.[0];
-                                  if (f) handleOpenImageUpload(activePage, f);
+                                  if (f) {
+                                    setCropFile(f);
+                                    setCropTarget(activeChapter.id);
+                                  }
                                   e.target.value = '';
                                 }}
                               />
                             </label>
-                            {activePage.mediaAssetId && mediaMap.get(activePage.mediaAssetId) && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const src = mediaMap.get(activePage.mediaAssetId!);
-                                  if (src) {
-                                    void handleOpenExistingImageAdjust(activePage, src);
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
-                              >
-                                <Crop className="w-3.5 h-3.5" /> Adjust
-                              </button>
-                            )}
                           </div>
-                          {activePage.imageAttribution &&
-                            activePage.mediaAssetId &&
-                            mediaMap.get(activePage.mediaAssetId) && (
-                              <StockImageAttributionBadge
-                                attribution={activePage.imageAttribution}
-                                compact
-                                onRefreshSearch={() => {
-                                  setStockQueryVariant(0);
-                                  setStockPickerPageId(activePage.id);
-                                }}
-                              />
-                            )}
-                          {artRecovery && artRecovery.pageId === activePage.id && (
+
+                          {artProgress && generatingArtTarget === activeChapter.id && (
+                            <p className="text-[11px] text-indigo-600 dark:text-indigo-400">
+                              {formatHordePhaseLabel(artProgress.phase)}: {artProgress.message}
+                            </p>
+                          )}
+
+                          {artRecovery && artRecovery.target === activeChapter.id && (
                             <AiHordeRecoveryCard
                               compact
                               message={artRecovery.message}
                               code={artRecovery.code}
                               requiredKudos={artRecovery.requiredKudos}
-                              suggestedConfig={artRecovery.suggestedConfig || AI_HORDE_FREE_RETRY_PRESET}
-                              retrying={generatingArtPageId === activePage.id}
-                              onRetryPreset={(cfg) => void handleGeneratePageArt(activePage, cfg)}
+                              suggestedConfig={artRecovery.suggestedConfig}
+                              retrying={generatingArtTarget === activeChapter.id}
+                              onRetryPreset={(cfg) => void handleGenerateArtwork(activeChapter, cfg)}
                               onDismiss={() => setArtRecovery(null)}
                             />
                           )}
-                          {artProgress &&
-                            artProgress.phase !== 'idle' &&
-                            !(artRecovery && artRecovery.pageId === activePage.id) && (
-                              <p
-                                className={`text-[11px] ${
-                                  artProgress.phase === 'failed'
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : artProgress.phase === 'unavailable' || artProgress.phase === 'cancelled'
-                                      ? 'text-amber-600 dark:text-amber-400'
-                                      : artProgress.phase === 'completed'
-                                        ? 'text-emerald-600 dark:text-emerald-400'
-                                        : 'text-indigo-600 dark:text-indigo-400'
-                                }`}
-                              >
-                                <span className="font-semibold">{formatHordePhaseLabel(artProgress.phase)}:</span>{' '}
-                                {artProgress.message}
-                              </p>
-                            )}
                         </div>
                       </div>
-                    )}
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                        Page Text / Narrative
-                      </label>
-                      <textarea
-                        rows={5}
-                        value={activePage.bodyText || ''}
-                        onChange={(e) =>
-                          updatePages((curr) =>
-                            curr.map((p) => (p.id === activePage.id ? { ...p, bodyText: e.target.value } : p)),
-                          )
-                        }
-                        placeholder="Write the story paragraphs for this page..."
-                        className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
-                      />
                     </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                        Caption / Subtitle (optional)
-                      </label>
-                      <input
-                        value={activePage.caption || ''}
-                        onChange={(e) =>
-                          updatePages((curr) =>
-                            curr.map((p) => (p.id === activePage.id ? { ...p, caption: e.target.value } : p)),
-                          )
-                        }
-                        placeholder="Optional italic caption, dialogue quote, or author line"
-                        className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
-                      />
-                    </div>
-
-                    <div className="flex justify-end pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setStep('preview')}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
-                      >
-                        Preview Complete Book <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                  </>
                 )}
               </div>
             )}
-          </>
-        )}
 
-        {/* STEP 3: Preview & Export */}
-        {step === 'preview' && (
-          <div className="space-y-5">
-            {!project || pages.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-10 text-center text-sm text-slate-500">
-                Add at least one page to preview and export your book.
+            {/* TAB 4: LAYOUT, PREVIEW & EXPORT */}
+            {tab === 'export' && (
+              <div className="space-y-4">
+                {!project ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-12 text-center text-xs text-slate-500">
+                    Create a book first to format and export.
+                  </div>
+                ) : (
+                  <>
+                    {/* Export Actions Bar */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Export Book ({currentPageSizeSpec.label})
+                        </h2>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {stats.totalWords.toLocaleString()} words · ~{stats.estimatedPages} pages · {chapters.length} chapters
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <button
+                          type="button"
+                          disabled={exporting !== null}
+                          onClick={() => void handleExport('pdf')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold disabled:opacity-50"
+                        >
+                          {exporting === 'pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                          PDF
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exporting !== null}
+                          onClick={() => void handleExport('print')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] font-medium disabled:opacity-50"
+                        >
+                          {exporting === 'print' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+                          Print-Friendly PDF
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exporting !== null}
+                          onClick={() => void handleExport('docx')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] font-medium disabled:opacity-50"
+                        >
+                          {exporting === 'docx' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                          DOCX
+                        </button>
+                        <button
+                          type="button"
+                          disabled={exporting !== null}
+                          onClick={() => void handleExport('epub')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-50 dark:hover:bg-[#1C2232] font-medium disabled:opacity-50"
+                        >
+                          {exporting === 'epub' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookOpen className="w-3.5 h-3.5" />}
+                          EPUB
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid xl:grid-cols-12 gap-4 items-start">
+                      {/* Formatting & Front/Back Matter Controls */}
+                      <div className="xl:col-span-6 space-y-4">
+                        <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3 text-xs">
+                          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Page Layout &amp; Typography
+                          </h3>
+                          <div className="grid sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Print Size
+                              </label>
+                              <select
+                                value={meta.layout.pageSize}
+                                onChange={(e) =>
+                                  updateLayout({ pageSize: e.target.value as BookPageSize })
+                                }
+                                className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                              >
+                                {Object.values(BOOK_PAGE_SIZES).map((sz) => (
+                                  <option key={sz.id} value={sz.id}>
+                                    {sz.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Font Family
+                              </label>
+                              <select
+                                value={meta.layout.fontFamily}
+                                onChange={(e) =>
+                                  updateLayout({ fontFamily: e.target.value as BookFontFamily })
+                                }
+                                className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                              >
+                                <option value="serif">Classic Serif (Times / Georgia)</option>
+                                <option value="sans">Modern Sans (Helvetica / Calibri)</option>
+                                <option value="mono">Typewriter Mono</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Font Size ({meta.layout.fontSizePt} pt)
+                              </label>
+                              <input
+                                type="range"
+                                min={9}
+                                max={15}
+                                step={0.5}
+                                value={meta.layout.fontSizePt}
+                                onChange={(e) => updateLayout({ fontSizePt: Number(e.target.value) })}
+                                className="w-full"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Margins ({meta.layout.marginPt} pt)
+                              </label>
+                              <input
+                                type="range"
+                                min={30}
+                                max={80}
+                                step={2}
+                                value={meta.layout.marginPt}
+                                onChange={(e) => updateLayout({ marginPt: Number(e.target.value) })}
+                                className="w-full"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Line Spacing ({meta.layout.lineHeight.toFixed(2)})
+                              </label>
+                              <input
+                                type="range"
+                                min={1.2}
+                                max={2.0}
+                                step={0.05}
+                                value={meta.layout.lineHeight}
+                                onChange={(e) => updateLayout({ lineHeight: Number(e.target.value) })}
+                                className="w-full"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                                Paragraph Gap ({meta.layout.paragraphSpacingPt} pt)
+                              </label>
+                              <input
+                                type="range"
+                                min={2}
+                                max={20}
+                                step={1}
+                                value={meta.layout.paragraphSpacingPt}
+                                onChange={(e) =>
+                                  updateLayout({ paragraphSpacingPt: Number(e.target.value) })
+                                }
+                                className="w-full"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid sm:grid-cols-2 gap-2 pt-1">
+                            {(
+                              [
+                                ['includeCoverPage', 'Title / Cover page'],
+                                ['includeCopyrightPage', 'Copyright page'],
+                                ['includeDedicationPage', 'Dedication page'],
+                                ['includePrefacePage', 'Preface / Introduction'],
+                                ['showToc', 'Table of Contents'],
+                                ['showPageNumbers', 'Page numbers'],
+                                ['showHeaders', 'Running header'],
+                                ['chapterStartNewPage', 'New page per chapter'],
+                                ['includeBackMatter', 'Back matter pages'],
+                              ] as const
+                            ).map(([key, label]) => (
+                              <label key={key} className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(meta.layout[key])}
+                                  onChange={(e) => updateLayout({ [key]: e.target.checked })}
+                                  className="rounded"
+                                />
+                                {label}
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Front & Back Matter Content */}
+                        <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3 text-xs">
+                          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Cover, Front Matter &amp; Back Matter
+                          </h3>
+
+                          {/* Cover artwork actions */}
+                          <div className="flex items-center gap-3 p-2.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]">
+                            <div className="w-12 h-16 rounded border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] overflow-hidden shrink-0 flex items-center justify-center">
+                              {meta.coverMediaAssetId && mediaMap.get(meta.coverMediaAssetId) ? (
+                                <img
+                                  src={mediaMap.get(meta.coverMediaAssetId)}
+                                  alt="Cover"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <BookOpen className="w-4 h-4 text-slate-400" />
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                disabled={generatingArtTarget === 'cover'}
+                                onClick={() => void handleGenerateArtwork('cover')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold disabled:opacity-50"
+                              >
+                                {generatingArtTarget === 'cover' ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" />
+                                )}
+                                AI Cover
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setStockModalTarget('cover')}
+                                className="px-2.5 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-white dark:hover:bg-[#1C2232]"
+                              >
+                                Stock Cover
+                              </button>
+                              <label className="px-2.5 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-white dark:hover:bg-[#1C2232] cursor-pointer">
+                                Upload
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  className="sr-only"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) {
+                                      setCropFile(f);
+                                      setCropTarget('cover');
+                                    }
+                                    e.target.value = '';
+                                  }}
+                                />
+                              </label>
+                            </div>
+                          </div>
+
+                          <div className="grid sm:grid-cols-2 gap-2.5">
+                            <input
+                              value={meta.authorName}
+                              onChange={(e) => updateMeta({ authorName: e.target.value })}
+                              placeholder="Author name"
+                              className="px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            />
+                            <input
+                              value={meta.subtitle}
+                              onChange={(e) => updateMeta({ subtitle: e.target.value })}
+                              placeholder="Subtitle"
+                              className="px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                            />
+                          </div>
+                          <input
+                            value={meta.copyrightText}
+                            onChange={(e) => updateMeta({ copyrightText: e.target.value })}
+                            placeholder={`© ${new Date().getFullYear()} Author. All rights reserved.`}
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={meta.dedication}
+                            onChange={(e) => updateMeta({ dedication: e.target.value })}
+                            placeholder="Dedication..."
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={meta.preface}
+                            onChange={(e) => updateMeta({ preface: e.target.value })}
+                            placeholder="Preface or introduction..."
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={meta.acknowledgements}
+                            onChange={(e) => updateMeta({ acknowledgements: e.target.value })}
+                            placeholder="Acknowledgements..."
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={meta.authorBio}
+                            onChange={(e) => updateMeta({ authorBio: e.target.value })}
+                            placeholder="About the author..."
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={meta.backCoverBlurb}
+                            onChange={(e) => updateMeta({ backCoverBlurb: e.target.value })}
+                            placeholder="Back cover blurb..."
+                            className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Live Print-Proportioned Preview */}
+                      <div className="xl:col-span-6 space-y-3">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-700 dark:text-slate-200">
+                            Live Preview ({currentPageSizeSpec.shortLabel})
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={previewPageIdx === 0}
+                              onClick={() => setPreviewPageIdx((i) => Math.max(0, i - 1))}
+                              className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] disabled:opacity-35"
+                              aria-label="Previous chapter preview"
+                            >
+                              <ArrowLeft className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="font-mono-num text-[11px] text-slate-500">
+                              Ch {previewPageIdx + 1} / {chapters.length}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={previewPageIdx >= chapters.length - 1}
+                              onClick={() =>
+                                setPreviewPageIdx((i) => Math.min(chapters.length - 1, i + 1))
+                              }
+                              className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] disabled:opacity-35"
+                              aria-label="Next chapter preview"
+                            >
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {chapters[previewPageIdx] && (
+                          <div
+                            className={`bg-white text-slate-900 rounded-lg border border-slate-300 shadow-md mx-auto w-full max-w-[460px] flex flex-col justify-between overflow-hidden ${
+                              meta.layout.fontFamily === 'sans'
+                                ? 'font-sans'
+                                : meta.layout.fontFamily === 'mono'
+                                  ? 'font-mono'
+                                  : 'font-serif'
+                            }`}
+                            style={{
+                              aspectRatio: currentPageSizeSpec.aspectCss,
+                              padding: `${Math.round(meta.layout.marginPt * 0.65)}px`,
+                            }}
+                          >
+                            <div className="space-y-3 overflow-y-auto flex-1 pr-1">
+                              {meta.layout.showHeaders && (
+                                <p className="text-[9px] text-center uppercase tracking-wider text-slate-400">
+                                  {project.title}
+                                </p>
+                              )}
+                              <div>
+                                <p className="text-[9px] uppercase tracking-widest text-slate-400">
+                                  Chapter {chapters[previewPageIdx].chapterNumber}
+                                </p>
+                                <h3 className="text-lg font-bold text-slate-900 leading-tight">
+                                  {chapters[previewPageIdx].title}
+                                </h3>
+                              </div>
+                              {chapters[previewPageIdx].mediaAssetId &&
+                                mediaMap.get(chapters[previewPageIdx].mediaAssetId) &&
+                                chapters[previewPageIdx].imagePosition !== 'bottom' && (
+                                  <img
+                                    src={mediaMap.get(chapters[previewPageIdx].mediaAssetId)}
+                                    alt={chapters[previewPageIdx].title}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full max-h-40 object-cover rounded"
+                                  />
+                                )}
+                              <div
+                                className="text-slate-800 whitespace-pre-wrap"
+                                style={{
+                                  fontSize: `${Math.max(10, meta.layout.fontSizePt - 1)}px`,
+                                  lineHeight: meta.layout.lineHeight,
+                                }}
+                              >
+                                {chapters[previewPageIdx].content || 'Draft this chapter to preview it here.'}
+                              </div>
+                            </div>
+                            {meta.layout.showPageNumbers && (
+                              <p className="pt-2 text-center text-[9px] text-slate-400 font-mono-num">
+                                {previewPageIdx + 1}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#10141F] border border-slate-200 dark:border-[#242B3D]">
-                    <button
-                      type="button"
-                      onClick={() => setSpreadMode(false)}
-                      className={`px-3 py-1 text-xs font-medium rounded-md ${
-                        !spreadMode ? 'bg-white dark:bg-[#141925] text-slate-900 dark:text-white' : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      Single Page
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSpreadMode(true)}
-                      className={`px-3 py-1 text-xs font-medium rounded-md ${
-                        spreadMode ? 'bg-white dark:bg-[#141925] text-slate-900 dark:text-white' : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      Two-Page Spread
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={previewIdx === 0}
-                      onClick={() => setPreviewIdx((i) => Math.max(0, i - (spreadMode ? 2 : 1)))}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] disabled:opacity-40"
-                    >
-                      <ArrowLeft className="w-3.5 h-3.5" /> Prev
-                    </button>
-                    <span className="text-xs font-mono-num text-slate-500">
-                      {previewIdx + 1} / {pages.length}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={previewIdx >= pages.length - (spreadMode ? 2 : 1)}
-                      onClick={() => setPreviewIdx((i) => Math.min(pages.length - 1, i + (spreadMode ? 2 : 1)))}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] disabled:opacity-40"
-                    >
-                      Next <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className={`mx-auto ${
-                    spreadMode ? 'grid md:grid-cols-2 gap-4 max-w-4xl' : 'max-w-md'
-                  }`}
-                >
-                  {pages[previewIdx] && renderPageCardPreview(pages[previewIdx])}
-                  {spreadMode && pages[previewIdx + 1] && renderPageCardPreview(pages[previewIdx + 1])}
-                </div>
-
-                <div className="flex flex-wrap justify-center gap-3 pt-2">
-                  <button
-                    type="button"
-                    disabled={exporting !== null}
-                    onClick={() => void handleExport('pdf')}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
-                  >
-                    {exporting === 'pdf' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                    Download Illustrated PDF
-                  </button>
-                  <button
-                    type="button"
-                    disabled={exporting !== null}
-                    onClick={() => void handleExport('docx')}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg border border-slate-300 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-[#1C2232] disabled:opacity-50"
-                  >
-                    {exporting === 'docx' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                    Download Illustrated DOCX
-                  </button>
-                </div>
-              </>
             )}
-          </div>
-        )}
+          </main>
+
+          {/* RIGHT SIDEBAR: Persistent AI Model Selector, Writing Assistant & Context */}
+          {rightOpen && (
+            <aside className="w-full lg:w-80 shrink-0 space-y-4">
+              {/* Persistent AI Model Selector */}
+              <div
+                ref={modelSelectRef}
+                className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Active AI Model
+                  </h3>
+                  {renderModelStatusBadge()}
+                </div>
+
+                <ModelSelectWithQuota
+                  compact
+                  label="Text Provider & Model"
+                  task="text"
+                  models={models}
+                  providers={providers}
+                  vaultStatuses={vaultStatuses}
+                  usageSnapshots={usageSnapshots}
+                  value={selectedModelKey}
+                  onChange={handleModelChange}
+                  onConnected={(status, quota) => {
+                    updateVaultStatus(status);
+                    updateQuotaSnapshot(quota);
+                  }}
+                />
+
+                {activeProviderMeta && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    {activeProviderMeta.billingNotice}
+                  </p>
+                )}
+              </div>
+
+              {/* AI Writing Assistant */}
+              {project && activeChapter && (
+                <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                    AI Writing Assistant
+                  </h3>
+                  <div className="grid grid-cols-2 gap-1.5 text-xs">
+                    {(
+                      [
+                        ['continue', 'Continue'],
+                        ['rewrite', 'Rewrite'],
+                        ['expand', 'Expand'],
+                        ['grammar', 'Polish Grammar'],
+                        ['summarize', 'Summarize'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={assisting || !activeChapter.content.trim()}
+                        onClick={() => void handleRunAssist(id, activeChapter.content)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] hover:border-indigo-500 text-slate-700 dark:text-slate-200 disabled:opacity-40 text-left"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {assisting && (
+                    <div className="flex items-center gap-2 text-xs text-indigo-600 dark:text-indigo-400">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Thinking with {activeModelMeta?.label || activeSelection.modelId}...
+                    </div>
+                  )}
+
+                  {assistResult && (
+                    <div className="rounded-lg border border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-500/10 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between font-semibold text-indigo-700 dark:text-indigo-300 capitalize">
+                        <span>{assistResult.action} suggestion</span>
+                        <button
+                          type="button"
+                          onClick={() => setAssistResult(null)}
+                          className="p-0.5 hover:opacity-75"
+                          aria-label="Discard suggestion"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="max-h-48 overflow-y-auto whitespace-pre-wrap text-slate-700 dark:text-slate-200 leading-relaxed">
+                        {assistResult.text}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {assistResult.action === 'summarize' ? (
+                          <button
+                            type="button"
+                            onClick={() => applyAssistSuggestion('save_summary')}
+                            className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold"
+                          >
+                            Save Summary
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => applyAssistSuggestion('append')}
+                              className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold"
+                            >
+                              Append
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyAssistSuggestion('replace_selection')}
+                              className="px-2.5 py-1 rounded border border-indigo-500 text-indigo-700 dark:text-indigo-300 font-semibold"
+                            >
+                              Replace
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setAssistResult(null)}
+                          className="px-2.5 py-1 rounded text-slate-500 hover:underline"
+                        >
+                          Discard
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Active Chapter Notes & Continuity */}
+              {project && activeChapter && (
+                <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-2.5 text-xs">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Chapter {activeChapter.chapterNumber} Notes
+                  </h3>
+                  <textarea
+                    rows={3}
+                    value={activeChapter.summary}
+                    onChange={(e) =>
+                      updateChapters((curr) =>
+                        curr.map((c) => (c.id === activeChapter.id ? { ...c, summary: e.target.value } : c)),
+                      )
+                    }
+                    placeholder="Continuity summary passed to later chapters..."
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                  />
+                  <textarea
+                    rows={2}
+                    value={activeChapter.authorNotes}
+                    onChange={(e) =>
+                      updateChapters((curr) =>
+                        curr.map((c) =>
+                          c.id === activeChapter.id ? { ...c, authorNotes: e.target.value } : c,
+                        ),
+                      )
+                    }
+                    placeholder="Private author notes..."
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                  />
+                </div>
+              )}
+
+              {/* Character Reference */}
+              {project && (project.characters?.length || 0) > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-2 text-xs">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Characters ({project.characters?.length})
+                  </h3>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {project.characters?.map((c, idx) => (
+                      <div key={`${c.name}_${idx}`} className="border-b last:border-b-0 border-slate-100 dark:border-[#242B3D] pb-1.5 last:pb-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">{c.name}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {c.visualDescription || c.role}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </aside>
+          )}
+        </div>
       </div>
 
+      {/* Stock Image Search Modal (Pixabay & Unsplash) */}
+      {stockModalTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Search stock illustrations and photos"
+          onClick={() => setStockModalTarget(null)}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[88vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Search Free Photos &amp; Illustrations (Pixabay &amp; Unsplash)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setStockModalTarget(null)}
+                aria-label="Close stock search"
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <StockImageSearchPanel
+              initialQuery={renderStockQueryForTarget(stockModalTarget)}
+              defaultOrientation={stockModalTarget === 'cover' ? 'portrait' : 'landscape'}
+              defaultAspect={stockModalTarget === 'cover' ? '3:4' : '4:3'}
+              selectLabel="Insert into Book"
+              onRegenerateQuery={() => {
+                const nextV = stockQueryVariant + 1;
+                setStockQueryVariant(nextV);
+                return extractVisualSearchQuery(
+                  {
+                    title: stockModalTarget === 'cover' ? project?.title || '' : activeChapter?.title || '',
+                    imagePrompt: activeChapter?.imagePrompt || '',
+                    description:
+                      stockModalTarget === 'cover'
+                        ? meta.subtitle || project?.summary || ''
+                        : activeChapter?.summary || '',
+                  },
+                  nextV,
+                );
+              }}
+              onSelect={(payload) => handleSelectStockImage(stockModalTarget, payload)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Crop & Adjust Modal */}
       {cropFile && (
         <ImageCropAdjustModal
           file={cropFile}
-          title="Crop & Adjust Book Illustration"
-          defaultAspect={activePage?.bookLayout === 'split' ? '3:4' : '4:3'}
+          title={cropTarget === 'cover' ? 'Crop Book Cover' : 'Crop Chapter Illustration'}
+          defaultAspect={cropTarget === 'cover' ? '3:4' : '4:3'}
           onCancel={() => {
             setCropFile(null);
-            setCropTargetPageId(null);
+            setCropTarget(null);
           }}
-          onApply={(res) => {
-            void handleApplyCroppedImage(res.dataUrl, res.mimeType, res.name);
-          }}
+          onApply={(res) => void handleApplyCrop(res)}
         />
       )}
-
-      {stockPickerPageId && project && (() => {
-        const targetPage = pages.find((p) => p.id === stockPickerPageId);
-        if (!targetPage) return null;
-        const suggestedQuery = extractVisualSearchQuery(
-          {
-            title: targetPage.title || project.title,
-            imagePrompt: targetPage.imagePrompt || '',
-            description: targetPage.bodyText || targetPage.caption || '',
-          },
-          stockQueryVariant,
-        );
-        const handleSelectForPage = async (payload: SelectedStockImagePayload) => {
-          const assetId = `book_stock_${project.id}_${Date.now()}`;
-          await saveMediaAsset({
-            id: assetId,
-            projectId: project.id,
-            kind: 'image',
-            mimeType: payload.mimeType || 'image/jpeg',
-            name: `${payload.item.provider}-${payload.item.externalId}.jpg`,
-            dataUrl: payload.imageUrl,
-            createdAt: new Date().toISOString(),
-          });
-          setMediaMap((prev) => new Map(prev).set(assetId, payload.imageUrl));
-          updatePages((curr) =>
-            curr.map((p) =>
-              p.id === targetPage.id
-                ? { ...p, mediaAssetId: assetId, imageAttribution: payload.attribution }
-                : p,
-            ),
-          );
-          setStockPickerPageId(null);
-          notify(
-            `Applied ${payload.item.sourceName} image to Page ${targetPage.pageNumber}.`,
-            'success',
-          );
-        };
-        return (
-          <div
-            className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Search stock image for book page"
-            onClick={() => setStockPickerPageId(null)}
-          >
-            <div
-              className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] shadow-2xl overflow-hidden"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-[#242B3D]">
-                <div className="min-w-0">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                    Search Stock Image · Page {targetPage.pageNumber}: {targetPage.title || 'Untitled'}
-                  </h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Review results and click Use for Page to confirm insertion with attribution.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setStockPickerPageId(null)}
-                  aria-label="Close stock image picker"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="p-5 overflow-y-auto">
-                <StockImageSearchPanel
-                  compact
-                  autoSearchOnMount
-                  initialQuery={suggestedQuery}
-                  defaultOrientation={targetPage.bookLayout === 'split' ? 'portrait' : 'landscape'}
-                  defaultAspect={targetPage.bookLayout === 'split' ? '3:4' : '4:3'}
-                  selectLabel="Use for Page"
-                  onRegenerateQuery={() => {
-                    const nextVariant = stockQueryVariant + 1;
-                    setStockQueryVariant(nextVariant);
-                    return extractVisualSearchQuery(
-                      {
-                        title: targetPage.title || project.title,
-                        imagePrompt: targetPage.imagePrompt || '',
-                        description: targetPage.bodyText || targetPage.caption || '',
-                      },
-                      nextVariant,
-                    );
-                  }}
-                  onSelect={handleSelectForPage}
-                />
-              </div>
-            </div>
-          </div>
-        );
-      })()}
     </StudioLayout>
   );
 }

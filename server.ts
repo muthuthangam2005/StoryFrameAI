@@ -16,6 +16,9 @@ import {
 } from './server/keyVault.ts';
 import { getUsageSnapshotsForUser } from './server/usageTracker.ts';
 import {
+  assistBookWriting,
+  generateBookChapter,
+  generateBookOutline,
   generateComicScript,
   generateStory,
   generateStudioImage,
@@ -310,7 +313,15 @@ const storySchema = z.object({
 app.post('/api/ai/story', requireAuth, aiLimiter, async (req, res) => {
   const parsed = storySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid story generation parameters.' });
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.') || 'parameter'}: ${issue.message}`)
+      .join('; ');
+    res.status(400).json({
+      error: details
+        ? `Invalid story generation parameters (${details}).`
+        : 'Invalid story generation parameters.',
+    });
     return;
   }
   if (!parsed.data.idea?.trim() && !parsed.data.sourceText?.trim()) {
@@ -324,6 +335,146 @@ app.post('/api/ai/story', requireAuth, aiLimiter, async (req, res) => {
     recordSafeError('/api/ai/story', err);
     res.status(400).json({
       error: err instanceof Error ? redactApiSecrets(err.message) : 'Story generation failed.',
+    });
+  }
+});
+
+// Dedicated Book Studio AI Routes (Zero silent fallback to another model)
+const bookOutlineSchema = z.object({
+  title: z.string().max(160).optional(),
+  idea: z.string().max(8000).optional(),
+  description: z.string().max(2000).optional(),
+  sourceText: z.string().max(40000).optional(),
+  genre: z.string().min(1).max(64),
+  audience: z.string().min(1).max(64),
+  language: z.string().min(1).max(32).default('English'),
+  style: z.string().min(1).max(64).default('Narrative'),
+  tone: z.string().min(1).max(64).default('Engaging'),
+  chapterCount: z.number().int().min(1).max(40),
+  chapterLength: z.enum(['Short', 'Medium', 'Long']).default('Medium'),
+  perspective: z.string().min(1).max(64).default('Third-person limited'),
+  mainCharacters: z.string().max(2000).optional(),
+  setting: z.string().max(2000).optional(),
+  provider: providerEnum,
+  model: z.string().min(1).max(120),
+});
+
+app.post('/api/ai/book/outline', requireAuth, aiLimiter, async (req, res) => {
+  const parsed = bookOutlineSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'field'}: ${i.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid book outline parameters (${details}).` });
+    return;
+  }
+  if (!parsed.data.idea?.trim() && !parsed.data.sourceText?.trim() && !parsed.data.title?.trim()) {
+    res.status(400).json({ error: 'Enter a book title, idea, or upload source text first.' });
+    return;
+  }
+  try {
+    const result = await generateBookOutline(req.user!.uid, parsed.data);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/ai/book/outline', err);
+    res.status(400).json({
+      error: err instanceof Error ? redactApiSecrets(err.message) : 'Book outline generation failed.',
+    });
+  }
+});
+
+const bookChapterSchema = z.object({
+  bookTitle: z.string().min(1).max(160),
+  subtitle: z.string().max(200).optional(),
+  bookDescription: z.string().max(2000).optional(),
+  genre: z.string().min(1).max(64).default('Fiction'),
+  audience: z.string().min(1).max(64).default('General Readers'),
+  language: z.string().min(1).max(32).default('English'),
+  style: z.string().min(1).max(64).default('Narrative'),
+  tone: z.string().min(1).max(64).default('Engaging'),
+  perspective: z.string().min(1).max(64).default('Third-person limited'),
+  setting: z.string().max(2000).optional(),
+  characters: z
+    .array(
+      z.object({
+        name: z.string().max(80),
+        role: z.string().max(120),
+        visualDescription: z.string().max(400).optional(),
+      }),
+    )
+    .max(20)
+    .optional(),
+  totalChapters: z.number().int().min(1).max(40),
+  chapterNumber: z.number().int().min(1).max(40),
+  chapterTitle: z.string().min(1).max(160),
+  chapterSummary: z.string().max(2000).default(''),
+  keyEvents: z.string().max(2000).optional(),
+  previousSummaries: z
+    .array(
+      z.object({
+        chapterNumber: z.number().int().min(1).max(40),
+        title: z.string().max(160),
+        summary: z.string().max(800),
+      }),
+    )
+    .max(40)
+    .optional(),
+  targetWords: z.number().int().min(200).max(3500).default(900),
+  additionalNotes: z.string().max(1000).optional(),
+  provider: providerEnum,
+  model: z.string().min(1).max(120),
+});
+
+app.post('/api/ai/book/chapter', requireAuth, aiLimiter, async (req, res) => {
+  const parsed = bookChapterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'field'}: ${i.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid chapter generation parameters (${details}).` });
+    return;
+  }
+  try {
+    const result = await generateBookChapter(req.user!.uid, parsed.data);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/ai/book/chapter', err);
+    res.status(400).json({
+      error: err instanceof Error ? redactApiSecrets(err.message) : 'Chapter generation failed.',
+    });
+  }
+});
+
+const bookAssistSchema = z.object({
+  action: z.enum(['continue', 'rewrite', 'expand', 'summarize', 'grammar']),
+  text: z.string().min(1).max(14000),
+  context: z.string().max(2400).optional(),
+  language: z.string().min(1).max(32).default('English'),
+  tone: z.string().min(1).max(64).default('Engaging'),
+  style: z.string().min(1).max(64).default('Narrative'),
+  provider: providerEnum,
+  model: z.string().min(1).max(120),
+});
+
+app.post('/api/ai/book/assist', requireAuth, aiLimiter, async (req, res) => {
+  const parsed = bookAssistSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'field'}: ${i.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid writing assistant request (${details}).` });
+    return;
+  }
+  try {
+    const result = await assistBookWriting(req.user!.uid, parsed.data);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/ai/book/assist', err);
+    res.status(400).json({
+      error: err instanceof Error ? redactApiSecrets(err.message) : 'Writing assistant failed.',
     });
   }
 });

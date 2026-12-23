@@ -19,6 +19,12 @@ StoryFrame AI is a full-stack storytelling and multimedia studio built with Reac
   - Graceful fallback: if one provider is unconfigured, times out, or hits a rate limit, results from the other provider still load with a clear status notice.
 - **Unified Media Library (`/app/media`)**: Per-user UID-scoped IndexedDB library for images, narration clips, background music, and video exports with inline preview, search, filter, rename, download, copy-to-project, and delete.
 - **Standalone Free Audio Generator (`/app/free-audio`)**: Upload PDF, DOCX, TXT, or images, paste text, choose a supported language and voice, preview, download, and import into video projects.
+- **Book Studio (`/app/book`)**:
+  - 3-pane responsive workspace (collapsible left chapters/books panel, center studio, collapsible right AI model & writing assistant panel).
+  - Full AI model selection (`ModelSelectWithQuota`) supporting all 34 backend-verified text models across Gemini, Groq, OpenRouter (incl. DeepSeek), NVIDIA NIM, Cloudflare Workers AI, Cohere, Mistral, Z.AI, Pollinations, GitHub Models, and Hugging Face — persisted per project with **zero silent fallback**.
+  - Dedicated Book AI endpoints (`/api/ai/book/outline`, `/api/ai/book/chapter`, `/api/ai/book/assist`) with field-level Zod diagnostics, continuity summaries across chapters, cancel/abort support, and safe suggestion preview (no silent overwrites).
+  - Supports up to **40 chapters**, starter templates, PDF/DOCX/TXT import, rich block editor (headings, bold/italic, quotes, lists, undo/redo, live preview, whole-book Find & Replace), chapter & cover illustrations (AI Horde free default, Cloudflare Workers AI BYOK, Pixabay/Unsplash stock search with attribution, upload + crop).
+  - Front/back matter, Table of Contents, print sizes (**A4, A5, 6×9, Letter**), live paginated preview, and client-side export to **PDF, Print-Friendly PDF, DOCX, and EPUB 3**.
 - **Video & Storyboard Studios**: Scene ordering (drag-and-drop, up/down, shuffle), include/exclude selection, manual durations, image crop/resize/adjust modal, batch scene generation, and in-browser MP4 export via FFmpeg.wasm.
 
 ## Local Development
