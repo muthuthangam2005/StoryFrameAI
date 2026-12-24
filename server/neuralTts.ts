@@ -353,7 +353,7 @@ function inferStyleOffsetsFromPrompt(styleDirection?: string): {
   return { rate, pitch, volume };
 }
 
-function splitForNeuralTts(text: string, maxLen = 1600): string[] {
+export function splitForNeuralTts(text: string, maxLen = 1600): string[] {
   const clean = text.trim();
   if (!clean) return [];
   if (clean.length <= maxLen) return [clean];
@@ -361,22 +361,50 @@ function splitForNeuralTts(text: string, maxLen = 1600): string[] {
   const sentences = clean.split(/(?<=[.!?।。！？؟])\s+/);
   const chunks: string[] = [];
   let current = '';
-  for (const s of sentences) {
-    if ((current + ' ' + s).trim().length > maxLen) {
-      if (current) chunks.push(current.trim());
-      if (s.length > maxLen) {
-        for (let i = 0; i < s.length; i += maxLen) {
-          chunks.push(s.slice(i, i + maxLen));
+
+  const pushOversizedSegment = (seg: string) => {
+    const words = seg.trim().split(/\s+/);
+    let buf = '';
+    for (const word of words) {
+      if (word.length > maxLen) {
+        if (buf) {
+          chunks.push(buf);
+          buf = '';
         }
+        for (let i = 0; i < word.length; i += maxLen) {
+          chunks.push(word.slice(i, i + maxLen));
+        }
+      } else if (!buf) {
+        buf = word;
+      } else if (buf.length + 1 + word.length <= maxLen) {
+        buf = `${buf} ${word}`;
+      } else {
+        chunks.push(buf);
+        buf = word;
+      }
+    }
+    if (buf) chunks.push(buf);
+  };
+
+  for (const rawSentence of sentences) {
+    const s = rawSentence.trim();
+    if (!s) continue;
+    const candidate = current ? `${current} ${s}` : s;
+    if (candidate.length > maxLen) {
+      if (current) {
+        chunks.push(current);
         current = '';
+      }
+      if (s.length > maxLen) {
+        pushOversizedSegment(s);
       } else {
         current = s;
       }
     } else {
-      current = (current + ' ' + s).trim();
+      current = candidate;
     }
   }
-  if (current) chunks.push(current.trim());
+  if (current) chunks.push(current);
   return chunks;
 }
 

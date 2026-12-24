@@ -1,5 +1,5 @@
 /**
- * Firestore Security Rules Verification Suite (Dirty Dozen Adversarial Payloads)
+ * Firestore Security Rules Verification Suite (Dirty Dozen + Chapter Security Payloads)
  * Designed for @firebase/rules-unit-testing against firestore.rules.
  */
 export const dirtyDozenPayloads = [
@@ -97,6 +97,50 @@ export const dirtyDozenPayloads = [
     operation: 'update',
     auth: { uid: 'attacker', token: { email_verified: true } },
     payload: { status: 'resolved' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '13. Cross-User Book Chapter Write',
+    collection: 'projects/victim_proj/chapters/ch1',
+    operation: 'create',
+    auth: { uid: 'attacker', token: { email_verified: true } },
+    payload: {
+      projectId: 'victim_proj',
+      ownerId: 'attacker',
+      chapterNumber: 1,
+      title: 'Injected',
+      summary: '',
+      keyEvents: '',
+      content: 'Malicious write',
+      authorNotes: '',
+      imagePrompt: '',
+      imagePosition: 'top',
+      imageCaption: '',
+      characters: [],
+      revision: 1,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '14. Chapter Bounds Poisoning (>40)',
+    collection: 'projects/p_owned/chapters/ch41',
+    operation: 'create',
+    auth: { uid: 'owner1', token: { email_verified: true } },
+    payload: {
+      projectId: 'p_owned',
+      ownerId: 'owner1',
+      chapterNumber: 41,
+      title: 'Too many',
+      summary: '',
+      keyEvents: '',
+      content: '',
+      authorNotes: '',
+      imagePrompt: '',
+      imagePosition: 'top',
+      imageCaption: '',
+      characters: [],
+      revision: 1,
+    },
     expected: 'PERMISSION_DENIED',
   },
 ];

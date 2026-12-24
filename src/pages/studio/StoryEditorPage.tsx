@@ -7,11 +7,13 @@ import {
   Download,
   History,
   Loader2,
+  PlusCircle,
   RotateCcw,
   Sparkles,
   Volume2,
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
+import { AppendScenesModal } from '../../components/AppendScenesModal';
 import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
 import { useAuth } from '../../context/AuthContext';
 import { useProjects } from '../../context/ProjectContext';
@@ -20,6 +22,7 @@ import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/usePro
 import { apiRequest } from '../../lib/apiClient';
 import { exportStoryAsDocx, exportStoryAsPdf, exportStoryAsTxt } from '../../lib/exporters';
 import { listProjectVersions } from '../../lib/projectService';
+import { VIDEO_MAX_SCENES } from '../../../shared/studioLimits';
 import type { ProjectVersion, QuotaSnapshot } from '../../types/storyframe';
 
 export function StoryEditorPage() {
@@ -40,6 +43,7 @@ export function StoryEditorPage() {
   const [refiningField, setRefiningField] = useState<string | null>(null);
   const [versions, setVersions] = useState<ProjectVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
+  const [showAppendModal, setShowAppendModal] = useState(false);
 
   useEffect(() => {
     if (!activeProject || !user?.emailVerified || activeProject.id.startsWith('local_')) {
@@ -184,7 +188,7 @@ export function StoryEditorPage() {
           </button>
           <button
             type="button"
-            onClick={() => exportStoryAsPdf(activeProject)}
+            onClick={() => void exportStoryAsPdf(activeProject)}
             className="px-2.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232] flex items-center justify-center gap-1"
           >
             <Download className="w-3.5 h-3.5" />
@@ -210,14 +214,29 @@ export function StoryEditorPage() {
       </div>
 
       <div className="border-t border-slate-200 dark:border-[#242B3D] pt-5">
-        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Next Studio Steps</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Next Studio Steps</h2>
+          <span className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+            {activeProject.scenes?.length || 0}/{VIDEO_MAX_SCENES} scenes
+          </span>
+        </div>
         <div className="mt-3 space-y-2">
+          {(activeProject.scenes?.length || 0) < VIDEO_MAX_SCENES && (
+            <button
+              type="button"
+              onClick={() => setShowAppendModal(true)}
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-cyan-300 hover:bg-indigo-600 hover:text-white transition-colors"
+            >
+              <PlusCircle className="w-3.5 h-3.5" />
+              Generate More Scenes (+ up to {VIDEO_MAX_SCENES})
+            </button>
+          )}
           <Link
             to="/app/storyboard"
             className="flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg bg-slate-100 dark:bg-[#1C2232] text-slate-800 dark:text-slate-100 hover:bg-indigo-600 hover:text-white transition-colors"
           >
             <Clapperboard className="w-3.5 h-3.5" />
-            Open Storyboard ({activeProject.scenes?.length || 0} scenes)
+            Open Storyboard ({activeProject.scenes?.length || 0}/{VIDEO_MAX_SCENES} scenes)
           </Link>
           <Link
             to="/app/comic"
@@ -308,7 +327,7 @@ export function StoryEditorPage() {
             </button>
             <button
               type="button"
-              onClick={() => exportStoryAsPdf(activeProject)}
+              onClick={() => void exportStoryAsPdf(activeProject)}
               className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D]"
             >
               Export PDF
@@ -421,6 +440,27 @@ export function StoryEditorPage() {
           ))}
         </div>
       </div>
+
+      {showAppendModal && (
+        <AppendScenesModal
+          project={activeProject}
+          onClose={() => setShowAppendModal(false)}
+          onAppended={(newScenes, storyContinuation) => {
+            updateActiveProject(
+              (prev) => ({
+                ...prev,
+                scenes: [...(prev.scenes || []), ...newScenes].slice(0, VIDEO_MAX_SCENES),
+                storyBody: storyContinuation
+                  ? `${prev.storyBody ? prev.storyBody + '\n\n' : ''}${storyContinuation}`
+                  : prev.storyBody,
+              }),
+              true,
+            );
+            notify(`Appended ${newScenes.length} continuation scene(s) safely.`, 'success');
+          }}
+          onError={(msg) => notify(msg, 'error')}
+        />
+      )}
     </StudioLayout>
   );
 }

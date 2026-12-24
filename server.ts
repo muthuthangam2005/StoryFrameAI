@@ -7,6 +7,21 @@ import { z } from 'zod';
 import { requireAdmin, requireAuth } from './server/authMiddleware.ts';
 import { MODEL_REGISTRY, PROVIDER_IDS, PROVIDERS, type ProviderId } from './server/modelRegistry.ts';
 import {
+  BOOK_ASSIST_MAX_SELECTION_CHARS,
+  BOOK_CHAPTER_AUTHOR_NOTES_MAX,
+  BOOK_CHAPTER_KEY_EVENTS_MAX,
+  BOOK_CHAPTER_SUMMARY_MAX,
+  BOOK_CHAPTER_TITLE_MAX,
+  BOOK_MAX_CHAPTERS,
+  OCR_MAX_BASE64_CHARS,
+  SCENE_MAX_DURATION_SEC,
+  SCENE_MIN_DURATION_SEC,
+  TTS_SINGLE_MAX_CHARS,
+  TTS_SPEAKER2_MAX_CHARS,
+  VIDEO_MAX_DURATION_SEC,
+  VIDEO_MAX_SCENES,
+} from './shared/studioLimits.ts';
+import {
   deleteAllVaultKeysForUser,
   deleteVaultKey,
   getVaultStatusForUser,
@@ -16,6 +31,7 @@ import {
 } from './server/keyVault.ts';
 import { getUsageSnapshotsForUser } from './server/usageTracker.ts';
 import {
+  appendStoryScenes,
   assistBookWriting,
   generateBookChapter,
   generateBookOutline,
@@ -38,6 +54,7 @@ import {
   recordSafeError,
   updateAdminRuntimeSettings,
 } from './server/adminStore.ts';
+import { syncAllRuntimeToFirestore } from './server/sqliteStore.ts';
 import {
   AiHordeError,
   cancelAiHordeJob,
@@ -63,6 +80,16 @@ import {
   testStockProviderConnection,
   trackUnsplashDownload,
 } from './server/stockImages.ts';
+import {
+  cancelManagedRenderJob,
+  cleanupManagedRenderJob,
+  createManagedRenderJob,
+  getManagedRenderJobStatus,
+  getManagedRenderOutputPath,
+  isServerFfmpegAvailable,
+  saveManagedJobAsset,
+  startManagedRenderJob,
+} from './server/videoRenderer.ts';
 
 const app = express();
 const APP_ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -264,13 +291,20 @@ app.delete('/api/vault/:provider', requireAuth, vaultLimiter, (req, res) => {
 });
 
 app.delete('/api/account/vault-wipe', requireAuth, (req, res) => {
-  deleteAllVaultKeysForUser(req.user!.uid);
-  res.json({ ok: true });
+  const result = deleteAllVaultKeysForUser(req.user!.uid);
+  if (result.remainingCount > 0) {
+    res.status(500).json({
+      error: 'Could not verify complete API vault erasure. Please retry.',
+      ...result,
+    });
+    return;
+  }
+  res.json({ ok: true, ...result });
 });
 
 // AI Generation Routes
 const ocrSchema = z.object({
-  base64Data: z.string().min(10).max(11_000_000),
+  base64Data: z.string().min(10).max(OCR_MAX_BASE64_CHARS),
   mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
 });
 
@@ -290,22 +324,22 @@ app.post('/api/ai/ocr', requireAuth, aiLimiter, async (req, res) => {
 });
 
 const storySchema = z.object({
-  idea: z.string().max(8000).optional(),
-  sourceText: z.string().max(40000).optional(),
+  idea: z.string().max(12000).optional(),
+  sourceText: z.string().max(80000).optional(),
   fidelity: z.enum(['faithful', 'creative']).optional(),
-  style: z.string().min(1).max(64),
-  length: z.enum(['Short', 'Medium', 'Long', 'Custom']),
-  customWordCount: z.number().int().min(150).max(4000).optional(),
-  audience: z.string().min(1).max(64),
-  language: z.string().min(1).max(32),
-  tone: z.string().min(1).max(64),
-  sceneCount: z.number().int().min(2).max(20),
-  characterCount: z.number().int().min(1).max(12),
-  narrationStyle: z.string().min(1).max(64),
-  mainCharacter: z.string().max(300).optional(),
-  setting: z.string().max(300).optional(),
-  desiredEnding: z.string().max(400).optional(),
-  additionalInstructions: z.string().max(1000).optional(),
+  style: z.string().trim().min(1).max(120).default('Adventure'),
+  length: z.enum(['Short', 'Medium', 'Long', 'Epic', 'Custom']).default('Medium'),
+  customWordCount: z.coerce.number().int().min(150).max(8000).optional(),
+  audience: z.string().trim().min(1).max(120).default('General'),
+  language: z.string().trim().min(1).max(64).default('English'),
+  tone: z.string().trim().min(1).max(120).default('Vivid & Engaging'),
+  sceneCount: z.coerce.number().int().min(2).max(VIDEO_MAX_SCENES),
+  characterCount: z.coerce.number().int().min(1).max(20).default(4),
+  narrationStyle: z.string().trim().min(1).max(120).default('Storyteller'),
+  mainCharacter: z.string().max(500).optional(),
+  setting: z.string().max(500).optional(),
+  desiredEnding: z.string().max(600).optional(),
+  additionalInstructions: z.string().max(1500).optional(),
   provider: providerEnum.default('gemini'),
   model: z.string().min(1).max(120).default('gemini-helium'),
 });
@@ -339,22 +373,84 @@ app.post('/api/ai/story', requireAuth, aiLimiter, async (req, res) => {
   }
 });
 
+const appendScenesSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().max(2000).default(''),
+  setting: z.string().max(1000).optional(),
+  characters: z
+    .array(
+      z.object({
+        name: z.string().max(100),
+        role: z.string().max(120),
+        visualDescription: z.string().max(500),
+      }),
+    )
+    .max(20)
+    .default([]),
+  beginning: z.string().max(8000).optional(),
+  mainEvents: z.string().max(16000).optional(),
+  climax: z.string().max(8000).optional(),
+  ending: z.string().max(8000).optional(),
+  existingScenes: z
+    .array(
+      z.object({
+        sceneNumber: z.coerce.number().int().min(1).max(VIDEO_MAX_SCENES),
+        title: z.string().max(200),
+        location: z.string().max(500).optional(),
+        description: z.string().max(3000).optional(),
+        narration: z.string().max(8000).optional(),
+      }),
+    )
+    .max(VIDEO_MAX_SCENES - 1)
+    .default([]),
+  additionalCount: z.coerce.number().int().min(1).max(VIDEO_MAX_SCENES),
+  direction: z.string().max(1500).optional(),
+  style: z.string().trim().min(1).max(120).default('Adventure'),
+  tone: z.string().trim().min(1).max(120).default('Vivid & Engaging'),
+  audience: z.string().trim().min(1).max(120).default('General'),
+  language: z.string().trim().min(1).max(64).default('English'),
+  narrationStyle: z.string().trim().min(1).max(120).default('Storyteller'),
+  provider: providerEnum.default('gemini'),
+  model: z.string().min(1).max(120).default('gemini-helium'),
+});
+
+app.post('/api/ai/story/append', requireAuth, aiLimiter, async (req, res) => {
+  const parsed = appendScenesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.') || 'parameter'}: ${issue.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid continuation parameters (${details}).` });
+    return;
+  }
+  try {
+    const result = await appendStoryScenes(req.user!.uid, parsed.data);
+    res.json(result);
+  } catch (err) {
+    recordSafeError('/api/ai/story/append', err);
+    res.status(400).json({
+      error: err instanceof Error ? redactApiSecrets(err.message) : 'Failed to generate additional scenes.',
+    });
+  }
+});
+
 // Dedicated Book Studio AI Routes (Zero silent fallback to another model)
 const bookOutlineSchema = z.object({
-  title: z.string().max(160).optional(),
+  title: z.string().max(BOOK_CHAPTER_TITLE_MAX).optional(),
   idea: z.string().max(8000).optional(),
-  description: z.string().max(2000).optional(),
-  sourceText: z.string().max(40000).optional(),
+  description: z.string().max(BOOK_CHAPTER_SUMMARY_MAX).optional(),
+  sourceText: z.string().max(120000).optional(),
   genre: z.string().min(1).max(64),
   audience: z.string().min(1).max(64),
   language: z.string().min(1).max(32).default('English'),
   style: z.string().min(1).max(64).default('Narrative'),
   tone: z.string().min(1).max(64).default('Engaging'),
-  chapterCount: z.number().int().min(1).max(40),
+  chapterCount: z.number().int().min(1).max(BOOK_MAX_CHAPTERS),
   chapterLength: z.enum(['Short', 'Medium', 'Long']).default('Medium'),
   perspective: z.string().min(1).max(64).default('Third-person limited'),
-  mainCharacters: z.string().max(2000).optional(),
-  setting: z.string().max(2000).optional(),
+  mainCharacters: z.string().max(3000).optional(),
+  setting: z.string().max(4000).optional(),
   provider: providerEnum,
   model: z.string().min(1).max(120),
 });
@@ -385,16 +481,16 @@ app.post('/api/ai/book/outline', requireAuth, aiLimiter, async (req, res) => {
 });
 
 const bookChapterSchema = z.object({
-  bookTitle: z.string().min(1).max(160),
-  subtitle: z.string().max(200).optional(),
-  bookDescription: z.string().max(2000).optional(),
+  bookTitle: z.string().min(1).max(BOOK_CHAPTER_TITLE_MAX),
+  subtitle: z.string().max(300).optional(),
+  bookDescription: z.string().max(BOOK_CHAPTER_SUMMARY_MAX).optional(),
   genre: z.string().min(1).max(64).default('Fiction'),
   audience: z.string().min(1).max(64).default('General Readers'),
   language: z.string().min(1).max(32).default('English'),
   style: z.string().min(1).max(64).default('Narrative'),
   tone: z.string().min(1).max(64).default('Engaging'),
   perspective: z.string().min(1).max(64).default('Third-person limited'),
-  setting: z.string().max(2000).optional(),
+  setting: z.string().max(4000).optional(),
   characters: z
     .array(
       z.object({
@@ -405,23 +501,23 @@ const bookChapterSchema = z.object({
     )
     .max(20)
     .optional(),
-  totalChapters: z.number().int().min(1).max(40),
-  chapterNumber: z.number().int().min(1).max(40),
-  chapterTitle: z.string().min(1).max(160),
-  chapterSummary: z.string().max(2000).default(''),
-  keyEvents: z.string().max(2000).optional(),
+  totalChapters: z.number().int().min(1).max(BOOK_MAX_CHAPTERS),
+  chapterNumber: z.number().int().min(1).max(BOOK_MAX_CHAPTERS),
+  chapterTitle: z.string().min(1).max(BOOK_CHAPTER_TITLE_MAX),
+  chapterSummary: z.string().max(BOOK_CHAPTER_SUMMARY_MAX).default(''),
+  keyEvents: z.string().max(BOOK_CHAPTER_KEY_EVENTS_MAX).optional(),
   previousSummaries: z
     .array(
       z.object({
-        chapterNumber: z.number().int().min(1).max(40),
-        title: z.string().max(160),
-        summary: z.string().max(800),
+        chapterNumber: z.number().int().min(1).max(BOOK_MAX_CHAPTERS),
+        title: z.string().max(BOOK_CHAPTER_TITLE_MAX),
+        summary: z.string().max(1200),
       }),
     )
-    .max(40)
+    .max(BOOK_MAX_CHAPTERS)
     .optional(),
   targetWords: z.number().int().min(200).max(3500).default(900),
-  additionalNotes: z.string().max(1000).optional(),
+  additionalNotes: z.string().max(BOOK_CHAPTER_AUTHOR_NOTES_MAX).optional(),
   provider: providerEnum,
   model: z.string().min(1).max(120),
 });
@@ -449,8 +545,8 @@ app.post('/api/ai/book/chapter', requireAuth, aiLimiter, async (req, res) => {
 
 const bookAssistSchema = z.object({
   action: z.enum(['continue', 'rewrite', 'expand', 'summarize', 'grammar']),
-  text: z.string().min(1).max(14000),
-  context: z.string().max(2400).optional(),
+  text: z.string().min(1).max(BOOK_ASSIST_MAX_SELECTION_CHARS),
+  context: z.string().max(3000).optional(),
   language: z.string().min(1).max(32).default('English'),
   tone: z.string().min(1).max(64).default('Engaging'),
   style: z.string().min(1).max(64).default('Narrative'),
@@ -699,11 +795,11 @@ const ttsSchema = z.object({
   ratePct: z.number().min(-50).max(100).optional(),
   pitchPct: z.number().min(-40).max(40).optional(),
   volumePct: z.number().min(-50).max(50).optional(),
-  text: z.string().trim().min(1).max(8000),
+  text: z.string().trim().min(1).max(TTS_SINGLE_MAX_CHARS),
   multiSpeaker: z.boolean().optional(),
   speaker2Name: z.string().max(40).optional(),
   speaker2Voice: z.string().max(100).optional(),
-  speaker2Text: z.string().max(2000).optional(),
+  speaker2Text: z.string().max(TTS_SPEAKER2_MAX_CHARS).optional(),
 });
 
 app.post('/api/ai/tts', requireAuth, aiLimiter, async (req, res) => {
@@ -753,16 +849,22 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
 });
 
 const adminConfigSchema = z.object({
-  aiHordeDailyLimit: z.number().int().min(1).max(500),
+  aiHordeDailyLimit: z.number().int().min(1).max(500).optional(),
+  firestoreSyncEnabled: z.boolean().optional(),
 });
 
-app.post('/api/admin/config', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/admin/config', requireAuth, requireAdmin, async (req, res) => {
   const parsed = adminConfigSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Daily free image limit must be between 1 and 500.' });
     return;
   }
   const updated = updateAdminRuntimeSettings(parsed.data);
+  if (updated.firestoreSyncEnabled) {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    void syncAllRuntimeToFirestore(bearer);
+  }
   res.json({ ok: true, ...updated });
 });
 
@@ -924,6 +1026,141 @@ app.delete('/api/admin/stock-providers/:provider', requireAuth, requireAdmin, va
   }
   const status = deleteAdminStockKey(parsed.data);
   res.json({ ok: true, status, providers: getAllStockProviderStatuses() });
+});
+
+// Native FFmpeg Video Rendering Pipeline (up to 50 frames / 10 minutes)
+const videoRenderStartSchema = z.object({
+  aspectRatio: z.enum(['16:9', '9:16', '1:1']),
+  resolutionPreset: z.enum(['720p', '1080p']).optional(),
+  fps: z.union([z.literal(24), z.literal(30)]).optional(),
+  transition: z.enum(['fade', 'slide', 'cut']),
+  audioMixMode: z.enum(['per_scene', 'full_story', 'both']).optional(),
+  autoFitDurations: z.boolean().optional(),
+  bgMusicVolume: z.number().min(0).max(1).optional(),
+  fullStoryAudioKey: z.string().max(100).optional(),
+  fullStoryDurationSec: z.number().min(0).max(VIDEO_MAX_DURATION_SEC).optional(),
+  bgMusicKey: z.string().max(100).optional(),
+  scenes: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(120),
+        sceneNumber: z.coerce.number().int().min(1).max(VIDEO_MAX_SCENES),
+        durationSec: z.coerce.number().min(SCENE_MIN_DURATION_SEC).max(SCENE_MAX_DURATION_SEC),
+        imageKey: z.string().min(2).max(100),
+        audioKey: z.string().min(2).max(100).optional(),
+        audioDurationSec: z.number().min(0).max(VIDEO_MAX_DURATION_SEC).optional(),
+      }),
+    )
+    .min(1)
+    .max(VIDEO_MAX_SCENES),
+  timelineSegments: z
+    .array(
+      z.object({
+        imageKey: z.string().min(2).max(100),
+        durationSec: z.coerce.number().min(0.04).max(VIDEO_MAX_DURATION_SEC),
+      }),
+    )
+    .max(600)
+    .optional(),
+});
+
+app.get('/api/video/render/capabilities', async (_req, res) => {
+  const available = await isServerFfmpegAvailable();
+  res.json({
+    serverFfmpegAvailable: available,
+    maxScenes: VIDEO_MAX_SCENES,
+    maxDurationSec: VIDEO_MAX_DURATION_SEC,
+  });
+});
+
+app.post('/api/video/render/start', requireAuth, async (req, res) => {
+  const available = await isServerFfmpegAvailable();
+  if (!available) {
+    res.status(503).json({
+      error: 'Native server FFmpeg encoder is not available on this host. Switch to browser fallback.',
+      code: 'FFMPEG_UNAVAILABLE',
+    });
+    return;
+  }
+  const parsed = videoRenderStartSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join('.') || 'field'}: ${i.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid render specification (${details}).` });
+    return;
+  }
+  try {
+    const result = createManagedRenderJob(req.user!.uid, parsed.data);
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? redactApiSecrets(err.message) : 'Could not create render job.',
+    });
+  }
+});
+
+app.post(
+  '/api/video/render/:jobId/asset',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '25mb' }),
+  (req, res) => {
+    const key = typeof req.query.key === 'string' ? req.query.key : '';
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      saveManagedJobAsset(req.params.jobId, req.user!.uid, key, buf);
+      res.json({ ok: true, key, bytes: buf.length });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Asset upload failed.';
+      res.status(msg.startsWith('Forbidden') ? 403 : 400).json({ error: msg });
+    }
+  },
+);
+
+app.post('/api/video/render/:jobId/run', requireAuth, (req, res) => {
+  try {
+    startManagedRenderJob(req.params.jobId, req.user!.uid);
+    res.status(202).json({ ok: true, status: 'running' });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not start render job.';
+    res.status(msg.startsWith('Forbidden') ? 403 : 400).json({ error: msg });
+  }
+});
+
+app.get('/api/video/render/:jobId/status', requireAuth, (req, res) => {
+  try {
+    const status = getManagedRenderJobStatus(req.params.jobId, req.user!.uid);
+    res.json(status);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Render job not found.';
+    res.status(msg.startsWith('Forbidden') ? 403 : 404).json({ error: msg });
+  }
+});
+
+app.post('/api/video/render/:jobId/cancel', requireAuth, (req, res) => {
+  try {
+    cancelManagedRenderJob(req.params.jobId, req.user!.uid);
+    res.json({ ok: true, status: 'cancelled' });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not cancel render job.';
+    res.status(msg.startsWith('Forbidden') ? 403 : 404).json({ error: msg });
+  }
+});
+
+app.get('/api/video/render/:jobId/download', requireAuth, (req, res) => {
+  try {
+    const outPath = getManagedRenderOutputPath(req.params.jobId, req.user!.uid);
+    res.download(outPath, 'storyframe-video.mp4', (err) => {
+      cleanupManagedRenderJob(req.params.jobId, req.user!.uid);
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream rendered MP4.' });
+      }
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Rendered MP4 unavailable.';
+    res.status(msg.startsWith('Forbidden') ? 403 : 404).json({ error: msg });
+  }
 });
 
 // Vite / Static Frontend Setup

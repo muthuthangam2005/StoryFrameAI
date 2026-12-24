@@ -27,6 +27,7 @@ import {
 import { downloadBlob, sanitizeFilename } from '../../lib/exporters';
 
 type FilterKind = 'all' | 'image' | 'audio' | 'music' | 'video';
+const PAGE_SIZE = 18;
 
 export function MediaLibraryPage() {
   const { user } = useAuth();
@@ -36,7 +37,9 @@ export function MediaLibraryPage() {
   const [assets, setAssets] = useState<StoredMediaAsset[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<FilterKind>('all');
+  const [projectFilter, setProjectFilter] = useState<string>('all');
   const [query, setQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
 
@@ -45,14 +48,20 @@ export function MediaLibraryPage() {
     try {
       const items = await listAllMediaAssets(user?.uid ?? null);
       setAssets(items);
+    } catch {
+      notify('Could not load local media library.', 'error');
     } finally {
       setLoading(false);
     }
-  }, [user?.uid]);
+  }, [notify, user?.uid]);
 
   useEffect(() => {
     void loadAssets();
   }, [loadAssets]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [filter, projectFilter, query]);
 
   const projectNameById = new Map<string, string>();
   projectNameById.set(FREE_AUDIO_LIBRARY_PROJECT_ID, 'Free Audio Library');
@@ -63,12 +72,16 @@ export function MediaLibraryPage() {
 
   const filtered = assets.filter((a) => {
     const matchesKind = filter === 'all' || a.kind === filter;
+    const matchesProject = projectFilter === 'all' || a.projectId === projectFilter;
     const q = query.trim().toLowerCase();
     const sourceLabel = (projectNameById.get(a.projectId) || '').toLowerCase();
     const matchesQuery =
       !q || a.name.toLowerCase().includes(q) || sourceLabel.includes(q);
-    return matchesKind && matchesQuery;
+    return matchesKind && matchesProject && matchesQuery;
   });
+
+  const visibleAssets = filtered.slice(0, visibleCount);
+  const hasMore = filtered.length > visibleCount;
 
   const handleDownload = async (asset: StoredMediaAsset) => {
     try {
@@ -97,10 +110,16 @@ export function MediaLibraryPage() {
       notify('Select or create a project first to attach this asset.', 'info');
       return;
     }
-    const copied = await copyMediaAssetToProject(asset.id, activeProject.id);
-    if (copied) {
-      await loadAssets();
-      notify(`Copied "${asset.name}" into "${activeProject.title}".`, 'success');
+    try {
+      const copied = await copyMediaAssetToProject(asset.id, activeProject.id);
+      if (copied) {
+        await loadAssets();
+        notify(`Copied "${asset.name}" into "${activeProject.title}".`, 'success');
+      } else {
+        notify('Asset could not be copied.', 'error');
+      }
+    } catch {
+      notify('Failed to copy media asset to the active project.', 'error');
     }
   };
 
@@ -112,16 +131,24 @@ export function MediaLibraryPage() {
       destructive: true,
     });
     if (!ok) return;
-    await deleteMediaAsset(asset.id);
-    setAssets((prev) => prev.filter((item) => item.id !== asset.id));
-    notify('Media file removed.', 'info');
+    try {
+      await deleteMediaAsset(asset.id);
+      setAssets((prev) => prev.filter((item) => item.id !== asset.id));
+      notify('Media file removed.', 'info');
+    } catch {
+      notify('Could not delete this media file.', 'error');
+    }
   };
 
   const handleSaveRename = async (id: string) => {
     if (renameValue.trim()) {
-      const updated = await renameMediaAsset(id, renameValue.trim());
-      if (updated) {
-        setAssets((prev) => prev.map((a) => (a.id === id ? updated : a)));
+      try {
+        const updated = await renameMediaAsset(id, renameValue.trim());
+        if (updated) {
+          setAssets((prev) => prev.map((a) => (a.id === id ? updated : a)));
+        }
+      } catch {
+        notify('Could not rename media asset.', 'error');
       }
     }
     setRenamingId(null);
@@ -190,14 +217,33 @@ export function MediaLibraryPage() {
             ))}
           </div>
 
-          <div className="relative w-full md:w-64">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search filename or project..."
-              className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-900 dark:text-slate-100"
-            />
+          <div className="flex flex-col sm:flex-row gap-2 w-full md:w-auto">
+            {projects.length > 0 && (
+              <select
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                aria-label="Filter media by project"
+                className="px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-900 dark:text-slate-100"
+              >
+                <option value="all">All Projects</option>
+                <option value="__media_library__">Standalone Artwork</option>
+                <option value={FREE_AUDIO_LIBRARY_PROJECT_ID}>Free Audio Library</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <div className="relative w-full md:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search filename or project..."
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-900 dark:text-slate-100"
+              />
+            </div>
           </div>
         </div>
 
@@ -239,8 +285,9 @@ export function MediaLibraryPage() {
             )}
           </div>
         ) : (
+          <>
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {filtered.map((asset) => {
+            {visibleAssets.map((asset) => {
               const sourceLabel = projectNameById.get(asset.projectId) || 'Saved Project';
               return (
                 <div
@@ -253,6 +300,7 @@ export function MediaLibraryPage() {
                       <img
                         src={asset.dataUrl}
                         alt={asset.name}
+                        loading="lazy"
                         referrerPolicy="no-referrer"
                         className="w-full aspect-video object-cover"
                       />
@@ -260,6 +308,7 @@ export function MediaLibraryPage() {
                       <video
                         src={asset.dataUrl}
                         controls
+                        preload="metadata"
                         className="w-full aspect-video bg-black"
                       />
                     ) : (
@@ -271,7 +320,7 @@ export function MediaLibraryPage() {
                             <Headphones className="w-5 h-5" />
                           )}
                         </div>
-                        <audio src={asset.dataUrl} controls className="w-full h-9" />
+                        <audio src={asset.dataUrl} controls preload="metadata" className="w-full h-9" />
                       </div>
                     )}
                   </div>
@@ -353,6 +402,18 @@ export function MediaLibraryPage() {
               );
             })}
           </div>
+          {hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:border-indigo-500/60 tabular-nums"
+              >
+                Load More ({filtered.length - visibleCount} remaining)
+              </button>
+            </div>
+          )}
+          </>
         )}
 
         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 pt-2">

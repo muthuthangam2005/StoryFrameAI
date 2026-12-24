@@ -1,16 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
   ChevronUp,
+  Copy,
   Film,
   GripVertical,
   Image as ImageIcon,
   Images,
+  LayoutGrid,
+  List,
   Loader2,
   Plus,
+  PlusCircle,
   RefreshCw,
   Search,
   Shuffle,
@@ -20,9 +25,11 @@ import {
   Undo2,
   Upload,
   UserPlus,
+  Volume2,
   X,
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
+import { AppendScenesModal } from '../../components/AppendScenesModal';
 import { VideoStepSwitcher } from '../../components/VideoStepSwitcher';
 import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
 import { AiHordeRecoveryCard, formatHordePhaseLabel } from '../../components/AiHordeRecoveryCard';
@@ -54,7 +61,20 @@ import {
 import { StockImageAttributionBadge } from '../../components/StockImageAttributionBadge';
 import { extractVisualSearchQuery } from '../../lib/stockImageClient';
 import { listMediaForProject, saveMediaAsset, type StoredMediaAsset } from '../../lib/mediaDb';
-import { getIncludedScenes, isSceneIncluded, renumberScenes, shuffleScenes } from '../../lib/videoPipeline';
+import {
+  formatDurationClock,
+  getIncludedScenes,
+  isSceneIncluded,
+  renumberScenes,
+  sanitizeDurationSec,
+  shuffleScenes,
+} from '../../lib/videoPipeline';
+import {
+  SCENE_MAX_DURATION_SEC,
+  SCENE_MIN_DURATION_SEC,
+  VIDEO_MAX_DURATION_SEC,
+  VIDEO_MAX_SCENES,
+} from '../../../shared/studioLimits';
 import type { CharacterItem, QuotaSnapshot, SceneItem } from '../../types/storyframe';
 
 interface PendingCropItem {
@@ -105,6 +125,10 @@ export function StoryboardStudioPage() {
   const [cropQueueTotal, setCropQueueTotal] = useState(0);
   const [stockPickerSceneId, setStockPickerSceneId] = useState<string | null>(null);
   const [stockQueryVariant, setStockQueryVariant] = useState(0);
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDurationSec, setBulkDurationSec] = useState(6);
+  const [showAppendModal, setShowAppendModal] = useState(false);
 
   const imageModels = models.filter((m) => m.task === 'image');
   const parsedModel = parseModelKey(selectedImageModelKey);
@@ -157,10 +181,28 @@ export function StoryboardStudioPage() {
   const scenes = activeProject.scenes || [];
   const includedScenes = getIncludedScenes(scenes);
   const characters = activeProject.characters || [];
-  const totalDuration = includedScenes.reduce((acc, s) => acc + (s.durationSec || 6), 0);
+  const totalDuration = includedScenes.reduce(
+    (acc, s) => acc + sanitizeDurationSec(s.durationSec, 6),
+    0,
+  );
+  const isOverDurationLimit = totalDuration > VIDEO_MAX_DURATION_SEC;
 
   const missingImageScenes = scenes.filter((s) => !s.mediaAssetId || !mediaMap[s.mediaAssetId]);
   const failedScenes = scenes.filter((s) => sceneJobs[s.id]?.phase === 'failed');
+  const bulkSelectedCount = scenes.filter((s) => bulkSelectedIds.has(s.id)).length;
+
+  const toggleBulkSelect = (sceneId: string) => {
+    setBulkSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sceneId)) next.delete(sceneId);
+      else next.add(sceneId);
+      return next;
+    });
+  };
+
+  const selectAllBulk = (selectAll: boolean) => {
+    setBulkSelectedIds(selectAll ? new Set(scenes.map((s) => s.id)) : new Set());
+  };
 
   const updateScene = (sceneId: string, patch: Partial<SceneItem>) => {
     updateActiveProject((prev) => ({
@@ -174,6 +216,10 @@ export function StoryboardStudioPage() {
   };
 
   const addScene = () => {
+    if (scenes.length >= VIDEO_MAX_SCENES) {
+      notify(`Maximum ${VIDEO_MAX_SCENES} frames reached. Delete or merge scenes before adding more.`, 'error');
+      return;
+    }
     const nextNum = scenes.length + 1;
     const newScene: SceneItem = {
       id: `sc_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -191,13 +237,88 @@ export function StoryboardStudioPage() {
       includeInVideo: true,
     };
     updateActiveProject((prev) => ({ ...prev, scenes: [...(prev.scenes || []), newScene] }), true);
-    notify(`Added Scene ${nextNum}.`, 'success');
+    notify(`Added Scene ${nextNum} (${nextNum}/${VIDEO_MAX_SCENES}).`, 'success');
+  };
+
+  const duplicateScene = (sceneId: string) => {
+    if (scenes.length >= VIDEO_MAX_SCENES) {
+      notify(`Cannot duplicate: maximum ${VIDEO_MAX_SCENES} frames reached.`, 'error');
+      return;
+    }
+    const idx = scenes.findIndex((s) => s.id === sceneId);
+    if (idx < 0) return;
+    const source = scenes[idx];
+    const clone: SceneItem = {
+      ...source,
+      id: `sc_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: `${source.title} (Copy)`.slice(0, 120),
+    };
+    const next = [...scenes];
+    next.splice(idx + 1, 0, clone);
+    updateActiveProject((prev) => ({ ...prev, scenes: renumberScenes(next) }), true);
+    notify(`Duplicated Scene ${source.sceneNumber}.`, 'success');
+  };
+
+  const applyBulkInclude = (include: boolean) => {
+    if (!bulkSelectedIds.size) return;
+    updateActiveProject(
+      (prev) => ({
+        ...prev,
+        scenes: (prev.scenes || []).map((s) =>
+          bulkSelectedIds.has(s.id) ? { ...s, includeInVideo: include } : s,
+        ),
+      }),
+      true,
+    );
+    notify(`${include ? 'Included' : 'Excluded'} ${bulkSelectedCount} selected frame(s).`, 'success');
+  };
+
+  const applyBulkDuration = () => {
+    if (!bulkSelectedIds.size) return;
+    const clamped = sanitizeDurationSec(bulkDurationSec, 6);
+    updateActiveProject(
+      (prev) => ({
+        ...prev,
+        scenes: (prev.scenes || []).map((s) =>
+          bulkSelectedIds.has(s.id) ? { ...s, durationSec: clamped } : s,
+        ),
+      }),
+      true,
+    );
+    notify(`Set ${clamped}s duration on ${bulkSelectedCount} frame(s).`, 'success');
+  };
+
+  const deleteBulkSelected = async () => {
+    if (!bulkSelectedCount) return;
+    const ok = await confirm({
+      title: `Delete ${bulkSelectedCount} selected frame(s)?`,
+      message: 'Selected scene cards will be removed from the storyboard and video timeline.',
+      confirmLabel: 'Delete Selected',
+      destructive: true,
+    });
+    if (!ok) return;
+    for (const id of bulkSelectedIds) {
+      sceneAbortRefs.current[id]?.abort();
+    }
+    const filtered = renumberScenes(scenes.filter((s) => !bulkSelectedIds.has(s.id)));
+    updateActiveProject((prev) => ({ ...prev, scenes: filtered }), true);
+    setBulkSelectedIds(new Set());
+    notify(`Deleted ${bulkSelectedCount} selected frame(s).`, 'info');
   };
 
   const handleAddImageFrames = (files: FileList | null) => {
     if (!files || !files.length) return;
+    const remainingSlots = Math.max(0, VIDEO_MAX_SCENES - scenes.length);
+    if (remainingSlots <= 0) {
+      notify(`Maximum ${VIDEO_MAX_SCENES} frames reached.`, 'error');
+      return;
+    }
     const valid: PendingCropItem[] = [];
     for (const f of Array.from(files)) {
+      if (valid.length >= remainingSlots) {
+        notify(`Only ${remainingSlots} frame slot(s) remaining (max ${VIDEO_MAX_SCENES}). Extra files were skipped.`, 'info');
+        break;
+      }
       const err = validateImageUploadFile(f);
       if (err) {
         notify(`${f.name}: ${err}`, 'error');
@@ -571,12 +692,24 @@ export function StoryboardStudioPage() {
     <div className="space-y-6">
       <div>
         <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Overview</h2>
-        <div className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-400 font-mono-num">
-          <div>Total Scenes: {scenes.length}</div>
+        <div className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+          <div>Frames: <strong className="text-slate-900 dark:text-white">{scenes.length}</strong> / {VIDEO_MAX_SCENES}</div>
           <div>Included in Video: {includedScenes.length}</div>
-          <div>Estimated Runtime: ~{totalDuration}s</div>
+          <div className={isOverDurationLimit ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
+            Est. Runtime: {formatDurationClock(totalDuration)} / {formatDurationClock(VIDEO_MAX_DURATION_SEC)}
+          </div>
           <div>Illustrated: {scenes.length - missingImageScenes.length} / {scenes.length}</div>
         </div>
+        {scenes.length < VIDEO_MAX_SCENES && (
+          <button
+            type="button"
+            onClick={() => setShowAppendModal(true)}
+            className="mt-3 w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-cyan-300 hover:bg-indigo-600 hover:text-white transition-colors"
+          >
+            <PlusCircle className="w-3.5 h-3.5" />
+            Generate More Scenes
+          </button>
+        )}
         {isAiHorde && hordeQuota && !hordeQuota.usingByok && (
           <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
             Free images left today: <strong className="text-slate-900 dark:text-white">{hordeQuota.remaining}</strong> / {hordeQuota.limit}
@@ -689,34 +822,91 @@ export function StoryboardStudioPage() {
           </div>
         </div>
 
-        {/* Scene Toolbar: Batch Generate, Selection & Shuffle */}
+        {/* Scene Toolbar: Capacity Counter, View Switcher, Batch Generate, Selection & Shuffle */}
         {scenes.length > 0 && (
           <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-3.5 space-y-3">
+            {isOverDurationLimit && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  Selected duration ({formatDurationClock(totalDuration)}) exceeds the 10:00 (600s) video limit. Trim frame durations or use "Fit to 10:00" in Video Studio.
+                </span>
+                <Link to="/app/video" className="font-semibold underline whitespace-nowrap">
+                  Adjust in Video Studio
+                </Link>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex flex-wrap items-center gap-2.5 text-slate-600 dark:text-slate-400 font-mono-num">
+              <div className="flex flex-wrap items-center gap-2.5 text-slate-600 dark:text-slate-400 tabular-nums">
                 <span>
-                  <strong className="text-slate-900 dark:text-white">{includedScenes.length}</strong> / {scenes.length} selected
+                  Frames: <strong className="text-slate-900 dark:text-white">{scenes.length}/{VIDEO_MAX_SCENES}</strong>
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>~{totalDuration}s</span>
+                <span>
+                  <strong className="text-slate-900 dark:text-white">{includedScenes.length}</strong> included
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className={isOverDurationLimit ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
+                  {formatDurationClock(totalDuration)} / {formatDurationClock(VIDEO_MAX_DURATION_SEC)}
+                </span>
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
                   onClick={() => setAllIncluded(true)}
                   className="font-sans font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
-                  Select All
+                  Include All
                 </button>
                 <button
                   type="button"
                   onClick={() => setAllIncluded(false)}
                   className="font-sans text-slate-500 hover:underline"
                 >
-                  None
+                  Exclude All
                 </button>
+                <span aria-hidden="true">·</span>
+                <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-[#242B3D] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('list')}
+                    title="Detailed list view"
+                    className={`px-2 py-1 inline-flex items-center gap-1 ${
+                      viewMode === 'list'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]'
+                    }`}
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">List</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grid')}
+                    title="Compact grid overview (ideal for up to 50 frames)"
+                    className={`px-2 py-1 inline-flex items-center gap-1 ${
+                      viewMode === 'grid'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1C2232]'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Grid</span>
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {scenes.length < VIDEO_MAX_SCENES && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAppendModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-cyan-300 hover:bg-indigo-600 hover:text-white font-semibold whitespace-nowrap transition-colors"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    + AI Scenes
+                  </button>
+                )}
                 {!batchRunning ? (
                   <>
                     {missingImageScenes.length > 0 && (
@@ -726,7 +916,7 @@ export function StoryboardStudioPage() {
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold whitespace-nowrap"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
-                        Generate All ({missingImageScenes.length})
+                        Generate Missing ({missingImageScenes.length})
                       </button>
                     )}
                     {failedScenes.length > 0 && (
@@ -770,6 +960,74 @@ export function StoryboardStudioPage() {
                   <Shuffle className="w-3.5 h-3.5" />
                   Shuffle
                 </button>
+              </div>
+            </div>
+
+            {/* Multi-select Bulk Actions Row */}
+            <div className="pt-2 border-t border-slate-100 dark:border-[#242B3D] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => selectAllBulk(bulkSelectedCount < scenes.length)}
+                  className="font-medium text-slate-700 dark:text-slate-300 hover:text-indigo-500"
+                >
+                  {bulkSelectedCount === scenes.length ? 'Clear Selection' : `Select All Frames (${scenes.length})`}
+                </button>
+                {bulkSelectedCount > 0 && (
+                  <>
+                    <span className="text-slate-400 tabular-nums">({bulkSelectedCount} selected):</span>
+                    <button
+                      type="button"
+                      onClick={() => applyBulkInclude(true)}
+                      className="px-2 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                    >
+                      Include
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyBulkInclude(false)}
+                      className="px-2 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                    >
+                      Exclude
+                    </button>
+                    <div className="inline-flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={SCENE_MIN_DURATION_SEC}
+                        max={SCENE_MAX_DURATION_SEC}
+                        value={bulkDurationSec}
+                        onChange={(e) => setBulkDurationSec(sanitizeDurationSec(e.target.value, 6))}
+                        className="w-14 px-1.5 py-0.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        onClick={applyBulkDuration}
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                      >
+                        Set Sec
+                      </button>
+                    </div>
+                    {!batchRunning && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = scenes.filter((s) => bulkSelectedIds.has(s.id));
+                          void runBatchScenes(target, 'Generating art for selected frames');
+                        }}
+                        className="px-2 py-1 rounded border border-indigo-500/40 text-indigo-600 dark:text-cyan-300 hover:bg-indigo-500/10 font-medium"
+                      >
+                        Generate Art
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void deleteBulkSelected()}
+                      className="px-2 py-1 rounded border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                    >
+                      Delete Selected
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -830,8 +1088,179 @@ export function StoryboardStudioPage() {
               Add First Scene
             </button>
           </div>
+        ) : viewMode === 'grid' ? (
+          <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4 max-h-[78vh] overflow-y-auto pr-1">
+            {scenes.map((scene, idx) => {
+              const imgUrl = scene.mediaAssetId ? mediaMap[scene.mediaAssetId] : undefined;
+              const included = isSceneIncluded(scene);
+              const job = sceneJobs[scene.id];
+              const isBusy =
+                job?.phase === 'submitting' ||
+                job?.phase === 'queued' ||
+                job?.phase === 'generating' ||
+                job?.phase === 'fetching';
+              const isSelected = bulkSelectedIds.has(scene.id);
+              const hasAudio = Boolean(scene.audioAssetId);
+
+              return (
+                <div
+                  key={scene.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDragSceneId(scene.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', scene.id);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverSceneId !== scene.id) setDragOverSceneId(scene.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverSceneId === scene.id) setDragOverSceneId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const fromId = dragSceneId || e.dataTransfer.getData('text/plain');
+                    reorderByDrop(fromId, scene.id);
+                    setDragSceneId(null);
+                    setDragOverSceneId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragSceneId(null);
+                    setDragOverSceneId(null);
+                  }}
+                  className={`rounded-xl border bg-white dark:bg-[#141925] p-3.5 space-y-2.5 transition-colors ${
+                    dragOverSceneId === scene.id && dragSceneId !== scene.id
+                      ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+                      : isSelected
+                        ? 'border-cyan-500'
+                        : 'border-slate-200 dark:border-[#242B3D]'
+                  } ${included ? '' : 'opacity-65'}`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleBulkSelect(scene.id)}
+                        title="Select frame for bulk actions"
+                        className="accent-cyan-500"
+                      />
+                      <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">
+                        #{String(scene.sceneNumber).padStart(2, '0')}
+                      </span>
+                      <input
+                        value={scene.title}
+                        onChange={(e) => updateScene(scene.id, { title: e.target.value })}
+                        className="min-w-0 flex-1 font-semibold bg-transparent border-b border-transparent focus:border-indigo-500 focus:outline-none text-slate-900 dark:text-white truncate"
+                      />
+                    </div>
+                    <label className="inline-flex items-center gap-1 text-[11px] text-slate-500 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={included}
+                        onChange={(e) => updateScene(scene.id, { includeInVideo: e.target.checked })}
+                        className="accent-indigo-600"
+                      />
+                      <span>Video</span>
+                    </label>
+                  </div>
+
+                  <div className="aspect-video rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-100 dark:bg-[#0B0F19] overflow-hidden flex items-center justify-center relative">
+                    {imgUrl ? (
+                      <img src={imgUrl} alt={scene.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    ) : (
+                      <ImageIcon className="w-6 h-6 text-slate-400 opacity-50" />
+                    )}
+                    {isBusy && (
+                      <div className="absolute inset-0 bg-slate-950/70 flex flex-col items-center justify-center text-white text-xs gap-1">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>{job ? formatHordePhaseLabel(job.phase) : 'Working'}</span>
+                      </div>
+                    )}
+                    {!included && !isBusy && (
+                      <div className="absolute inset-x-0 bottom-0 bg-slate-950/80 text-amber-200 text-[10px] py-0.5 text-center">
+                        Excluded
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span>
+                      {imgUrl ? (scene.imageAttribution ? 'Stock' : 'Art Ready') : 'No Image'} ·{' '}
+                      {hasAudio ? 'Audio Ready' : 'No Audio'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={SCENE_MIN_DURATION_SEC}
+                        max={SCENE_MAX_DURATION_SEC}
+                        step={0.5}
+                        value={sanitizeDurationSec(scene.durationSec, 6)}
+                        onChange={(e) => updateScene(scene.id, { durationSec: sanitizeDurationSec(e.target.value, 6) })}
+                        className="w-14 px-1.5 py-0.5 rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
+                      />
+                      <span>s</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    {isBusy ? (
+                      <button
+                        type="button"
+                        onClick={() => sceneAbortRefs.current[scene.id]?.abort()}
+                        className="flex-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-300 dark:border-[#242B3D]"
+                      >
+                        Cancel
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void generateSingleSceneArt(scene)}
+                        className="flex-1 px-2 py-1 text-[11px] font-semibold rounded bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
+                      >
+                        {imgUrl ? 'Regenerate' : 'Gen Art'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => duplicateScene(scene.id)}
+                      title="Duplicate frame"
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] text-slate-500 hover:text-indigo-500"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => moveScene(idx, -1)}
+                      disabled={idx === 0}
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] disabled:opacity-30"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => moveScene(idx, 1)}
+                      disabled={idx === scenes.length - 1}
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] disabled:opacity-30"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void removeScene(scene.id)}
+                      className="p-1.5 rounded border border-slate-200 dark:border-[#242B3D] text-slate-500 hover:text-rose-500"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-4 max-h-[78vh] overflow-y-auto pr-1">
             {scenes.map((scene, idx) => {
               const imgUrl = scene.mediaAssetId ? mediaMap[scene.mediaAssetId] : undefined;
               const included = isSceneIncluded(scene);
@@ -842,6 +1271,8 @@ export function StoryboardStudioPage() {
                 job?.phase === 'queued' ||
                 job?.phase === 'generating' ||
                 job?.phase === 'fetching';
+              const isSelected = bulkSelectedIds.has(scene.id);
+              const hasAudio = Boolean(scene.audioAssetId);
 
               return (
                 <div
@@ -874,7 +1305,9 @@ export function StoryboardStudioPage() {
                   className={`rounded-xl border bg-white dark:bg-[#141925] p-4 sm:p-5 grid lg:grid-cols-12 gap-5 transition-colors ${
                     isDropTarget
                       ? 'border-indigo-500 ring-2 ring-indigo-500/20'
-                      : 'border-slate-200 dark:border-[#242B3D]'
+                      : isSelected
+                        ? 'border-cyan-500'
+                        : 'border-slate-200 dark:border-[#242B3D]'
                   } ${included ? '' : 'opacity-60'}`}
                 >
                   {/* Visual Frame */}
@@ -1001,12 +1434,27 @@ export function StoryboardStudioPage() {
                         }}
                       />
                     )}
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2 tabular-nums">
+                      <span>{imgUrl ? 'Image Ready' : 'Missing Image'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1">
+                        {hasAudio && <Volume2 className="w-3 h-3 text-cyan-500" />}
+                        {hasAudio ? 'Narration Attached' : 'No Narration Audio'}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Scene Details */}
                   <div className="lg:col-span-8 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleBulkSelect(scene.id)}
+                          title="Select frame for bulk actions"
+                          className="accent-cyan-500 shrink-0"
+                        />
                         <span
                           title="Drag to reorder scene"
                           className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-grab active:cursor-grabbing shrink-0"
@@ -1036,6 +1484,15 @@ export function StoryboardStudioPage() {
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => duplicateScene(scene.id)}
+                          title="Duplicate frame"
+                          aria-label="Duplicate scene"
+                          className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-[#1C2232] text-slate-500 hover:text-indigo-500"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => moveScene(idx, -1)}
@@ -1096,13 +1553,26 @@ export function StoryboardStudioPage() {
                         <label className="text-xs text-slate-500 shrink-0">Duration (s)</label>
                         <input
                           type="number"
-                          min={2}
-                          max={60}
-                          value={scene.durationSec}
-                          onChange={(e) => updateScene(scene.id, { durationSec: Number(e.target.value) })}
+                          min={SCENE_MIN_DURATION_SEC}
+                          max={SCENE_MAX_DURATION_SEC}
+                          step={0.5}
+                          value={sanitizeDurationSec(scene.durationSec, 6)}
+                          onChange={(e) => updateScene(scene.id, { durationSec: sanitizeDurationSec(e.target.value, 6) })}
                           className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] font-mono-num"
                         />
                       </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Visual Description
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={scene.description}
+                        onChange={(e) => updateScene(scene.id, { description: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19]"
+                      />
                     </div>
 
                     <div className="grid sm:grid-cols-2 gap-3">
@@ -1241,6 +1711,26 @@ export function StoryboardStudioPage() {
           </div>
         );
       })()}
+      {showAppendModal && (
+        <AppendScenesModal
+          project={activeProject}
+          onClose={() => setShowAppendModal(false)}
+          onAppended={(newScenes, storyContinuation) => {
+            updateActiveProject(
+              (prev) => ({
+                ...prev,
+                scenes: [...(prev.scenes || []), ...newScenes].slice(0, VIDEO_MAX_SCENES),
+                storyBody: storyContinuation
+                  ? `${prev.storyBody ? prev.storyBody + '\n\n' : ''}${storyContinuation}`
+                  : prev.storyBody,
+              }),
+              true,
+            );
+            notify(`Appended ${newScenes.length} continuation frame(s).`, 'success');
+          }}
+          onError={(msg) => notify(msg, 'error')}
+        />
+      )}
     </StudioLayout>
   );
 }

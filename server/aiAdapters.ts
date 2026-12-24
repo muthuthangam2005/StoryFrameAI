@@ -1,4 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  SCENE_MAX_DURATION_SEC,
+  SCENE_MIN_DURATION_SEC,
+  STORY_BATCH_SIZE,
+  VIDEO_MAX_SCENES,
+} from '../shared/studioLimits.ts';
 import { findModel, findProvider, type ProviderId } from './modelRegistry.ts';
 import { getVaultCredentials, redactApiSecrets } from './keyVault.ts';
 import {
@@ -331,6 +337,40 @@ async function callCloudflareChat(
   return { content, usedByok: true, quota };
 }
 
+export function detectServerImageMime(
+  buf: Buffer,
+): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (buf.length < 12) return null;
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
 export async function runImageOcr(
   uid: string,
   base64Data: string,
@@ -339,6 +379,11 @@ export async function runImageOcr(
   const allowedMimes = ['image/png', 'image/jpeg', 'image/webp'];
   if (!allowedMimes.includes(mimeType)) {
     throw new Error('Unsupported image format for OCR. Use PNG, JPEG, or WebP.');
+  }
+  const headerBuf = Buffer.from(base64Data.slice(0, 32), 'base64');
+  const detected = detectServerImageMime(headerBuf);
+  if (!detected || detected !== mimeType) {
+    throw new Error('Uploaded file bytes do not match a valid PNG, JPEG, or WebP image.');
   }
   const { client } = getGeminiClientForUser(uid, true, false);
   const interaction = await client.interactions.create({
@@ -368,7 +413,7 @@ export interface StoryGenerationParams {
   sourceText?: string;
   fidelity?: 'faithful' | 'creative';
   style: string;
-  length: 'Short' | 'Medium' | 'Long' | 'Custom';
+  length: 'Short' | 'Medium' | 'Long' | 'Epic' | 'Custom';
   customWordCount?: number;
   audience: string;
   language: string;
@@ -380,6 +425,33 @@ export interface StoryGenerationParams {
   setting?: string;
   desiredEnding?: string;
   additionalInstructions?: string;
+  provider: ProviderId;
+  model: string;
+}
+
+export interface AppendStoryScenesParams {
+  title: string;
+  summary: string;
+  setting?: string;
+  characters: Array<{ name: string; role: string; visualDescription: string }>;
+  beginning?: string;
+  mainEvents?: string;
+  climax?: string;
+  ending?: string;
+  existingScenes: Array<{
+    sceneNumber: number;
+    title: string;
+    location?: string;
+    description?: string;
+    narration?: string;
+  }>;
+  additionalCount: number;
+  direction?: string;
+  style: string;
+  tone: string;
+  audience: string;
+  language: string;
+  narrationStyle: string;
   provider: ProviderId;
   model: string;
 }
@@ -488,15 +560,84 @@ const STORY_JSON_SCHEMA = {
   ],
 };
 
-function buildStoryPrompts(params: StoryGenerationParams): { system: string; user: string } {
-  const targetWords =
-    params.length === 'Short'
-      ? 450
-      : params.length === 'Medium'
-        ? 900
-        : params.length === 'Long'
-          ? 1600
-          : Math.min(3000, Math.max(200, params.customWordCount || 700));
+const STORY_BATCH_SCENES_SCHEMA = {
+  type: 'object',
+  properties: {
+    storyContinuation: { type: 'string' },
+    scenes: STORY_JSON_SCHEMA.properties.scenes,
+  },
+  required: ['scenes'],
+};
+
+export interface StoryBatchRange {
+  batchIndex: number;
+  totalBatches: number;
+  startScene: number;
+  endScene: number;
+  count: number;
+}
+
+export function planStorySceneBatches(
+  totalScenes: number,
+  batchSize = STORY_BATCH_SIZE,
+): StoryBatchRange[] {
+  const safeTotal = Math.max(1, Math.min(VIDEO_MAX_SCENES, Math.round(totalScenes)));
+  const safeBatch = Math.max(4, Math.min(20, Math.round(batchSize)));
+  const totalBatches = Math.max(1, Math.ceil(safeTotal / safeBatch));
+  const ranges: StoryBatchRange[] = [];
+  for (let i = 0; i < totalBatches; i++) {
+    const startScene = i * safeBatch + 1;
+    const endScene = Math.min(safeTotal, startScene + safeBatch - 1);
+    ranges.push({
+      batchIndex: i + 1,
+      totalBatches,
+      startScene,
+      endScene,
+      count: endScene - startScene + 1,
+    });
+  }
+  return ranges;
+}
+
+export function getStoryPacingBreakdown(totalScenes: number): {
+  beginningEnd: number;
+  risingEnd: number;
+  climaxEnd: number;
+  endingEnd: number;
+  summaryText: string;
+} {
+  const n = Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(totalScenes)));
+  const beginningEnd = Math.max(1, Math.round(n * 0.2));
+  const risingEnd = Math.max(beginningEnd + 1, Math.round(n * 0.6));
+  const climaxEnd = Math.max(risingEnd, Math.min(n - 1, Math.round(n * 0.85)));
+  const endingEnd = n;
+  return {
+    beginningEnd,
+    risingEnd,
+    climaxEnd,
+    endingEnd,
+    summaryText: `Act I Setup: Scenes 1-${beginningEnd}; Act II Rising Action: Scenes ${beginningEnd + 1}-${risingEnd}; Act III Climax: Scenes ${risingEnd + 1}-${climaxEnd}; Act IV Resolution: Scenes ${climaxEnd + 1}-${endingEnd}.`,
+  };
+}
+
+function getTargetWordCount(params: StoryGenerationParams): number {
+  if (params.length === 'Short') return Math.max(450, params.sceneCount * 55);
+  if (params.length === 'Medium') return Math.max(900, params.sceneCount * 75);
+  if (params.length === 'Long') return Math.max(1600, params.sceneCount * 95);
+  if (params.length === 'Epic') return Math.max(2800, params.sceneCount * 115);
+  return Math.min(8000, Math.max(200, params.customWordCount || Math.max(700, params.sceneCount * 75)));
+}
+
+function buildStoryPrompts(
+  params: StoryGenerationParams,
+  batch?: StoryBatchRange,
+): { system: string; user: string } {
+  const targetWords = getTargetWordCount(params);
+  const pacing = getStoryPacingBreakdown(params.sceneCount);
+  const batchCount = batch ? batch.count : params.sceneCount;
+  const batchRangeNote = batch && batch.totalBatches > 1
+    ? `This is Part 1 of ${batch.totalBatches} for a ${params.sceneCount}-scene story. Generate the full overarching story architecture (title, summary, setting, characters, beginning, mainEvents, climax, ending, opening prose) AND produce ONLY scenes ${batch.startScene} through ${batch.endScene} (${batchCount} scenes in total in the "scenes" array, numbered ${batch.startScene}..${batch.endScene}). Follow this overall pacing plan: ${pacing.summaryText}`
+    : `Produce exactly ${params.sceneCount} well-paced scenes following this arc (${pacing.summaryText}) and up to ${params.characterCount} distinct characters with consistent visual descriptions for illustration prompts.`;
 
   const fidelityInstruction =
     params.sourceText && params.fidelity === 'faithful'
@@ -508,9 +649,10 @@ function buildStoryPrompts(params: StoryGenerationParams): { system: string; use
     `Write in ${params.language}.`,
     `Style/Genre: ${params.style}. Tone: ${params.tone}. Target audience: ${params.audience}.`,
     `Narration style: ${params.narrationStyle}.`,
-    `Target story length: approximately ${targetWords} words.`,
-    `Produce exactly ${params.sceneCount} well-paced scenes and up to ${params.characterCount} distinct characters with consistent visual descriptions for illustration prompts.`,
+    `Target overall story scale: approximately ${targetWords} words across ${params.sceneCount} scenes and up to ${params.characterCount} distinct recurring characters with detailed visual descriptions.`,
+    batchRangeNote,
     fidelityInstruction,
+    'Every scene must have vivid narration, editable visual descriptions, smooth transition from the prior scene, realistic suggested durationSec (between 4 and 25 seconds per scene based on narration length), and a self-contained imagePrompt referencing character appearance.',
     'Return ONLY valid JSON strictly matching the schema keys: title, summary, setting, characters ([{name,role,visualDescription}]), beginning, mainEvents, climax, ending, storyBody, narrationScript, scenes ([{sceneNumber,title,description,characters,location,cameraAngle,visualComposition,dialogue,narration,imagePrompt,durationSec}]).',
   ].join(' ');
 
@@ -520,12 +662,44 @@ function buildStoryPrompts(params: StoryGenerationParams): { system: string; use
     params.setting ? `Setting: ${params.setting}` : '',
     params.desiredEnding ? `Desired Ending: ${params.desiredEnding}` : '',
     params.additionalInstructions ? `Additional Instructions: ${params.additionalInstructions}` : '',
-    params.sourceText ? `Source Document Content:\n${params.sourceText.slice(0, 32000)}` : '',
+    params.sourceText ? `Source Document Content:\n${params.sourceText.slice(0, 48000)}` : '',
   ]
     .filter(Boolean)
     .join('\n\n');
 
   return { system, user: userParts };
+}
+
+function normalizeSceneList(
+  rawScenes: unknown,
+  startNumber = 1,
+): GeneratedStoryResult['scenes'] {
+  if (!Array.isArray(rawScenes)) return [];
+  return rawScenes.map((item, idx) => {
+    const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const dur = Number(s.durationSec);
+    return {
+      sceneNumber: startNumber + idx,
+      title: typeof s.title === 'string' && s.title.trim() ? s.title.trim() : `Scene ${startNumber + idx}`,
+      description: typeof s.description === 'string' ? s.description : '',
+      characters: Array.isArray(s.characters) ? s.characters.map((c) => String(c)) : [],
+      location: typeof s.location === 'string' ? s.location : '',
+      cameraAngle: typeof s.cameraAngle === 'string' && s.cameraAngle.trim() ? s.cameraAngle : 'Medium shot',
+      visualComposition: typeof s.visualComposition === 'string' ? s.visualComposition : '',
+      dialogue: typeof s.dialogue === 'string' ? s.dialogue : '',
+      narration: typeof s.narration === 'string' ? s.narration : '',
+      imagePrompt:
+        typeof s.imagePrompt === 'string' && s.imagePrompt.trim()
+          ? s.imagePrompt
+          : typeof s.description === 'string'
+            ? s.description
+            : '',
+      durationSec: Math.max(
+        SCENE_MIN_DURATION_SEC,
+        Math.min(Math.min(60, SCENE_MAX_DURATION_SEC), Number.isFinite(dur) && dur > 0 ? Math.round(dur) : 8),
+      ),
+    };
+  });
 }
 
 function normalizeStoryResult(
@@ -542,112 +716,350 @@ function normalizeStoryResult(
     ending: parsed.ending || '',
     storyBody: parsed.storyBody || [parsed.beginning, parsed.mainEvents, parsed.climax, parsed.ending].filter(Boolean).join('\n\n'),
     narrationScript: parsed.narrationScript || parsed.storyBody || '',
-    scenes: Array.isArray(parsed.scenes)
-      ? parsed.scenes.map((s, idx) => ({
-          sceneNumber: s.sceneNumber || idx + 1,
-          title: s.title || `Scene ${idx + 1}`,
-          description: s.description || '',
-          characters: Array.isArray(s.characters) ? s.characters : [],
-          location: s.location || '',
-          cameraAngle: s.cameraAngle || 'Medium shot',
-          visualComposition: s.visualComposition || '',
-          dialogue: s.dialogue || '',
-          narration: s.narration || '',
-          imagePrompt: s.imagePrompt || s.description || '',
-          durationSec: Math.max(3, Math.min(30, Number(s.durationSec) || 6)),
-        }))
-      : [],
+    scenes: normalizeSceneList(parsed.scenes, 1),
   };
 }
 
-export async function generateStory(
+async function runStructuredJsonWithProvider<T>(
   uid: string,
-  params: StoryGenerationParams,
-): Promise<GeneratedStoryResult> {
-  const modelMeta = findModel(params.model, 'text', params.provider);
+  provider: ProviderId,
+  model: string,
+  system: string,
+  user: string,
+  geminiSchema: Record<string, unknown>,
+  maxTokens = 6500,
+): Promise<{ parsed: T; usedByok: boolean; quota: QuotaSnapshot }> {
+  const modelMeta = findModel(model, 'text', provider);
   if (!modelMeta) {
-    throw new Error(`Model "${params.model}" is not supported for provider "${params.provider}".`);
+    throw new Error(`Model "${model}" is not supported for provider "${provider}".`);
   }
 
-  const { system, user } = buildStoryPrompts(params);
-
-  if (params.provider === 'gemini') {
+  if (provider === 'gemini') {
     const { client, usedByok } = getGeminiClientForUser(uid, !modelMeta.requiresUserKey, false);
     try {
       const interaction = await client.interactions.create({
-        model: params.model,
+        model,
         system_instruction: system,
         input: user,
         store: false,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
-          schema: STORY_JSON_SCHEMA,
+          schema: geminiSchema,
         },
       });
       const raw = interaction.output_text?.trim();
       if (!raw) {
         throw new Error('Google AI Studio returned an empty response. Please try again.');
       }
-      const parsed = normalizeStoryResult(
-        safeParseJsonObject<Partial<Omit<GeneratedStoryResult, 'providerMeta' | 'quota'>>>(
-          raw,
-          'Google AI Studio',
-        ),
-      );
-      const quota = recordProviderUsage(uid, 'gemini', params.model, {
+      const parsed = safeParseJsonObject<T>(raw, 'Google AI Studio');
+      const quota = recordProviderUsage(uid, 'gemini', model, {
         tokensUsed: estimateTokens(system + user + raw),
       });
-      return {
-        ...parsed,
-        providerMeta: { provider: 'gemini', model: params.model, usedByok },
-        quota,
-      };
+      return { parsed, usedByok, quota };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Story generation failed.';
       if (msg.includes('429') || msg.toLowerCase().includes('quota')) {
-        recordProviderUsage(uid, 'gemini', params.model, { status: 429 });
+        recordProviderUsage(uid, 'gemini', model, { status: 429 });
       }
       throw new Error(redactApiSecrets(msg));
     }
   }
 
-  if (params.provider === 'cohere') {
-    const { content, usedByok, quota } = await callCohereChat(uid, params.model, system, user, 3600);
-    const parsed = normalizeStoryResult(safeParseJsonObject(content, 'Cohere'));
-    return {
-      ...parsed,
-      providerMeta: { provider: 'cohere', model: params.model, usedByok },
-      quota,
-    };
+  if (provider === 'cohere') {
+    const { content, usedByok, quota } = await callCohereChat(uid, model, system, user, maxTokens);
+    return { parsed: safeParseJsonObject<T>(content, 'Cohere'), usedByok, quota };
   }
 
-  if (params.provider === 'cloudflare') {
-    const { content, usedByok, quota } = await callCloudflareChat(uid, params.model, system, user, 3200);
-    const parsed = normalizeStoryResult(safeParseJsonObject(content, 'Cloudflare Workers AI'));
-    return {
-      ...parsed,
-      providerMeta: { provider: 'cloudflare', model: params.model, usedByok },
-      quota,
-    };
+  if (provider === 'cloudflare') {
+    const { content, usedByok, quota } = await callCloudflareChat(
+      uid,
+      model,
+      system,
+      user,
+      Math.min(4096, maxTokens),
+    );
+    return { parsed: safeParseJsonObject<T>(content, 'Cloudflare Workers AI'), usedByok, quota };
   }
 
   const { content, usedByok, quota } = await callOpenAICompatibleChat(
     uid,
-    params.provider,
-    params.model,
+    provider,
+    model,
     [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ],
-    { maxTokens: 3600, jsonMode: true },
+    { maxTokens, jsonMode: true },
   );
-  const label = findProvider(params.provider)?.name || params.provider;
-  const parsed = normalizeStoryResult(safeParseJsonObject(content, label));
+  const label = findProvider(provider)?.name || provider;
+  return { parsed: safeParseJsonObject<T>(content, label), usedByok, quota };
+}
+
+function buildContinuationPrompts(opts: {
+  title: string;
+  summary: string;
+  setting?: string;
+  characters: Array<{ name: string; role: string; visualDescription: string }>;
+  beginning?: string;
+  mainEvents?: string;
+  climax?: string;
+  ending?: string;
+  priorScenes: Array<{
+    sceneNumber: number;
+    title: string;
+    location?: string;
+    description?: string;
+    narration?: string;
+  }>;
+  startScene: number;
+  endScene: number;
+  totalTargetScenes: number;
+  style: string;
+  tone: string;
+  audience: string;
+  language: string;
+  narrationStyle: string;
+  direction?: string;
+  sourceText?: string;
+  fidelity?: 'faithful' | 'creative';
+}): { system: string; user: string } {
+  const count = opts.endScene - opts.startScene + 1;
+  const pacing = getStoryPacingBreakdown(opts.totalTargetScenes);
+  const system = [
+    'You are StoryFrame AI, a master story architect and visual director continuing a multi-scene storyboard.',
+    `Write in ${opts.language}. Style/Genre: ${opts.style}. Tone: ${opts.tone}. Audience: ${opts.audience}. Narration style: ${opts.narrationStyle}.`,
+    `Overall pacing guide: ${pacing.summaryText}`,
+    `Produce ONLY scenes ${opts.startScene} through ${opts.endScene} (${count} scenes) of ${opts.totalTargetScenes} total scenes, numbered sequentially starting at sceneNumber ${opts.startScene}.`,
+    'Maintain strict continuity with the story arc, recurring character appearances, visual style, and immediate transition from the preceding scene.',
+    opts.sourceText && opts.fidelity === 'faithful'
+      ? 'CRITICAL: Preserve factual accuracy from the source material without inventing unsupported claims.'
+      : '',
+    'Return ONLY valid JSON with keys: storyContinuation (optional prose paragraph(s) for this segment) and scenes ([{sceneNumber,title,description,characters,location,cameraAngle,visualComposition,dialogue,narration,imagePrompt,durationSec}]).',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const characterLines = opts.characters.length
+    ? opts.characters
+        .map((c) => `- ${c.name} (${c.role}): ${c.visualDescription}`)
+        .join('\n')
+    : 'None explicitly defined; stay consistent with established cast.';
+
+  const recentContext = opts.priorScenes
+    .slice(-3)
+    .map(
+      (s) =>
+        `Scene ${s.sceneNumber} (${s.title}${s.location ? ` @ ${s.location}` : ''}): ${
+          s.narration || s.description || ''
+        }`.slice(0, 400),
+    )
+    .join('\n');
+
+  const user = [
+    `Story Title: ${opts.title}`,
+    `Summary: ${opts.summary}`,
+    opts.setting ? `Setting: ${opts.setting}` : '',
+    `Characters & Visual Descriptions:\n${characterLines}`,
+    `Story Arc:\nBeginning: ${opts.beginning || ''}\nMain Events: ${opts.mainEvents || ''}\nClimax: ${opts.climax || ''}\nEnding: ${opts.ending || ''}`,
+    recentContext ? `Most Recent Prior Scenes (continue smoothly from here):\n${recentContext}` : '',
+    opts.direction ? `Continuation Direction from Creator:\n${opts.direction}` : '',
+    opts.sourceText ? `Source Material Excerpt:\n${opts.sourceText.slice(0, 24000)}` : '',
+    `Generate scenes ${opts.startScene} to ${opts.endScene} (${count} scenes) now.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { system, user };
+}
+
+export async function generateStory(
+  uid: string,
+  params: StoryGenerationParams,
+): Promise<GeneratedStoryResult> {
+  const safeSceneCount = Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(params.sceneCount)));
+  const safeParams: StoryGenerationParams = { ...params, sceneCount: safeSceneCount };
+  const batches = planStorySceneBatches(safeSceneCount, STORY_BATCH_SIZE);
+  const firstBatch = batches[0];
+
+  const { system, user } = buildStoryPrompts(safeParams, firstBatch);
+  const firstResp = await runStructuredJsonWithProvider<
+    Partial<Omit<GeneratedStoryResult, 'providerMeta' | 'quota'>>
+  >(uid, safeParams.provider, safeParams.model, system, user, STORY_JSON_SCHEMA, 6500);
+
+  const base = normalizeStoryResult(firstResp.parsed);
+  let collectedScenes = base.scenes.slice(0, firstBatch.count).map((s, idx) => ({
+    ...s,
+    sceneNumber: idx + 1,
+  }));
+  const storyChunks = [base.storyBody].filter(Boolean);
+  let lastQuota = firstResp.quota;
+  const usedByok = firstResp.usedByok;
+
+  for (let b = 1; b < batches.length; b++) {
+    const batch = batches[b];
+    const remainingNeeded = safeSceneCount - collectedScenes.length;
+    if (remainingNeeded <= 0) break;
+    const targetStart = collectedScenes.length + 1;
+    const targetEnd = Math.min(safeSceneCount, targetStart + Math.min(batch.count, remainingNeeded) - 1);
+
+    const contPrompts = buildContinuationPrompts({
+      title: base.title,
+      summary: base.summary,
+      setting: base.setting,
+      characters: base.characters,
+      beginning: base.beginning,
+      mainEvents: base.mainEvents,
+      climax: base.climax,
+      ending: base.ending,
+      priorScenes: collectedScenes,
+      startScene: targetStart,
+      endScene: targetEnd,
+      totalTargetScenes: safeSceneCount,
+      style: safeParams.style,
+      tone: safeParams.tone,
+      audience: safeParams.audience,
+      language: safeParams.language,
+      narrationStyle: safeParams.narrationStyle,
+      sourceText: safeParams.sourceText,
+      fidelity: safeParams.fidelity,
+    });
+
+    const batchResp = await runStructuredJsonWithProvider<{
+      storyContinuation?: string;
+      scenes?: unknown[];
+    }>(
+      uid,
+      safeParams.provider,
+      safeParams.model,
+      contPrompts.system,
+      contPrompts.user,
+      STORY_BATCH_SCENES_SCHEMA,
+      6500,
+    );
+
+    lastQuota = batchResp.quota;
+    if (batchResp.parsed.storyContinuation?.trim()) {
+      storyChunks.push(batchResp.parsed.storyContinuation.trim());
+    }
+    const nextScenes = normalizeSceneList(batchResp.parsed.scenes, collectedScenes.length + 1).slice(
+      0,
+      targetEnd - targetStart + 1,
+    );
+    collectedScenes = collectedScenes.concat(nextScenes);
+  }
+
+  // Ensure exact sequential numbering 1..N
+  collectedScenes = collectedScenes.slice(0, VIDEO_MAX_SCENES).map((s, idx) => ({
+    ...s,
+    sceneNumber: idx + 1,
+  }));
+
+  const combinedBody = storyChunks.join('\n\n');
+  const combinedNarration =
+    batches.length > 1
+      ? collectedScenes.map((s) => s.narration || s.description).filter(Boolean).join('\n\n')
+      : base.narrationScript || combinedBody;
+
   return {
-    ...parsed,
-    providerMeta: { provider: params.provider, model: params.model, usedByok },
-    quota,
+    ...base,
+    storyBody: combinedBody || base.storyBody,
+    narrationScript: combinedNarration || base.narrationScript,
+    scenes: collectedScenes,
+    providerMeta: {
+      provider: safeParams.provider,
+      model: safeParams.model,
+      usedByok,
+    },
+    quota: lastQuota,
+  };
+}
+
+export async function appendStoryScenes(
+  uid: string,
+  params: AppendStoryScenesParams,
+): Promise<{
+  scenes: GeneratedStoryResult['scenes'];
+  storyContinuation: string;
+  providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+  quota: QuotaSnapshot;
+}> {
+  const existingCount = params.existingScenes.length;
+  const maxAddable = Math.max(0, VIDEO_MAX_SCENES - existingCount);
+  if (maxAddable <= 0) {
+    throw new Error(`This story already has ${VIDEO_MAX_SCENES} scenes (the maximum capacity).`);
+  }
+  const targetAdd = Math.max(1, Math.min(maxAddable, Math.round(params.additionalCount)));
+  const batches = planStorySceneBatches(targetAdd, STORY_BATCH_SIZE);
+
+  let appended: GeneratedStoryResult['scenes'] = [];
+  const priorCombined = [...params.existingScenes];
+  const continuationChunks: string[] = [];
+  let lastQuota!: QuotaSnapshot;
+  let usedByok = false;
+
+  for (const batch of batches) {
+    const startScene = existingCount + appended.length + 1;
+    const endScene = Math.min(
+      existingCount + targetAdd,
+      startScene + batch.count - 1,
+    );
+    const { system, user } = buildContinuationPrompts({
+      title: params.title,
+      summary: params.summary,
+      setting: params.setting,
+      characters: params.characters,
+      beginning: params.beginning,
+      mainEvents: params.mainEvents,
+      climax: params.climax,
+      ending: params.ending,
+      priorScenes: priorCombined,
+      startScene,
+      endScene,
+      totalTargetScenes: existingCount + targetAdd,
+      style: params.style,
+      tone: params.tone,
+      audience: params.audience,
+      language: params.language,
+      narrationStyle: params.narrationStyle,
+      direction: params.direction,
+    });
+
+    const resp = await runStructuredJsonWithProvider<{
+      storyContinuation?: string;
+      scenes?: unknown[];
+    }>(uid, params.provider, params.model, system, user, STORY_BATCH_SCENES_SCHEMA, 6000);
+
+    lastQuota = resp.quota;
+    usedByok = resp.usedByok;
+    if (resp.parsed.storyContinuation?.trim()) {
+      continuationChunks.push(resp.parsed.storyContinuation.trim());
+    }
+    const normalized = normalizeSceneList(resp.parsed.scenes, startScene).slice(
+      0,
+      endScene - startScene + 1,
+    );
+    appended = appended.concat(normalized);
+    priorCombined.push(
+      ...normalized.map((s) => ({
+        sceneNumber: s.sceneNumber,
+        title: s.title,
+        location: s.location,
+        description: s.description,
+        narration: s.narration,
+      })),
+    );
+  }
+
+  return {
+    scenes: appended.map((s, idx) => ({ ...s, sceneNumber: existingCount + idx + 1 })),
+    storyContinuation: continuationChunks.join('\n\n'),
+    providerMeta: {
+      provider: params.provider,
+      model: params.model,
+      usedByok,
+    },
+    quota: lastQuota,
   };
 }
 
@@ -887,7 +1299,9 @@ export async function generateBookChapter(
   quota: QuotaSnapshot;
 }> {
   const providerName = findProvider(params.provider)?.name || params.provider;
-  const recentContext = (params.previousSummaries || []).slice(-6);
+  const allPrev = params.previousSummaries || [];
+  const earlierRecap = allPrev.length > 8 ? allPrev.slice(0, allPrev.length - 8) : [];
+  const recentContext = allPrev.slice(-8);
 
   const system = [
     `You are an accomplished ${params.genre} author writing Chapter ${params.chapterNumber} of ${params.totalChapters} in ${params.language}.`,
@@ -899,16 +1313,21 @@ export async function generateBookChapter(
 
   const user = [
     `Book: ${params.bookTitle}${params.subtitle ? ` — ${params.subtitle}` : ''}`,
-    params.bookDescription ? `Premise: ${params.bookDescription.slice(0, 800)}` : '',
-    params.setting ? `Setting: ${params.setting.slice(0, 600)}` : '',
+    params.bookDescription ? `Premise: ${params.bookDescription.slice(0, 1200)}` : '',
+    params.setting ? `Setting: ${params.setting.slice(0, 1000)}` : '',
     params.characters?.length
       ? `Characters:\n${params.characters
-          .slice(0, 12)
+          .slice(0, 16)
           .map((c) => `- ${c.name} (${c.role})${c.visualDescription ? `: ${c.visualDescription}` : ''}`)
           .join('\n')}`
       : '',
+    earlierRecap.length
+      ? `Earlier Story Thread:\n${earlierRecap
+          .map((p) => `Ch ${p.chapterNumber} "${p.title}": ${p.summary.slice(0, 160)}`)
+          .join('\n')}`
+      : '',
     recentContext.length
-      ? `Previous Chapter Summaries (maintain continuity, do not repeat):\n${recentContext
+      ? `Recent Chapter Summaries (maintain continuity, do not repeat):\n${recentContext
           .map((p) => `Ch ${p.chapterNumber} "${p.title}": ${p.summary}`)
           .join('\n')}`
       : '',
@@ -1004,8 +1423,8 @@ export async function assistBookWriting(
   const system = `You are an expert book editor working in ${params.language} (${params.style} style, ${params.tone} tone). Follow the instruction strictly with zero preamble or commentary.`;
   const user = [
     `Instruction: ${instructions[params.action]}`,
-    params.context ? `Book / Chapter Context:\n${params.context.slice(0, 2000)}` : '',
-    `Text:\n${params.text.slice(0, 12000)}`,
+    params.context ? `Book / Chapter Context:\n${params.context.slice(0, 2800)}` : '',
+    `Text:\n${params.text}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1016,7 +1435,7 @@ export async function assistBookWriting(
     params.model,
     system,
     user,
-    { maxTokens: 2400, jsonMode: false, taskLabel: `Writing assist (${params.action})` },
+    { maxTokens: 4096, jsonMode: false, taskLabel: `Writing assist (${params.action})` },
   );
 
   return {
@@ -1365,28 +1784,57 @@ export async function generateStudioImage(
   throw new Error('Unsupported image provider.');
 }
 
-function splitTextIntoSafeChunks(text: string, maxLen = 1100): string[] {
+export function splitTextIntoSafeChunks(text: string, maxLen = 1100): string[] {
   const clean = text.trim();
+  if (!clean) return [];
   if (clean.length <= maxLen) return [clean];
-  const sentences = clean.split(/(?<=[.!?])\s+/);
+  const sentences = clean.split(/(?<=[.!?।。！？؟])\s+/);
   const chunks: string[] = [];
   let current = '';
-  for (const s of sentences) {
-    if ((current + ' ' + s).trim().length > maxLen) {
-      if (current) chunks.push(current.trim());
-      if (s.length > maxLen) {
-        for (let i = 0; i < s.length; i += maxLen) {
-          chunks.push(s.slice(i, i + maxLen));
+
+  const pushOversizedSentence = (seg: string) => {
+    const words = seg.trim().split(/\s+/);
+    let buf = '';
+    for (const word of words) {
+      if (word.length > maxLen) {
+        if (buf) {
+          chunks.push(buf);
+          buf = '';
         }
+        for (let i = 0; i < word.length; i += maxLen) {
+          chunks.push(word.slice(i, i + maxLen));
+        }
+      } else if (!buf) {
+        buf = word;
+      } else if (buf.length + 1 + word.length <= maxLen) {
+        buf = `${buf} ${word}`;
+      } else {
+        chunks.push(buf);
+        buf = word;
+      }
+    }
+    if (buf) chunks.push(buf);
+  };
+
+  for (const rawSentence of sentences) {
+    const s = rawSentence.trim();
+    if (!s) continue;
+    const candidate = current ? `${current} ${s}` : s;
+    if (candidate.length > maxLen) {
+      if (current) {
+        chunks.push(current);
         current = '';
+      }
+      if (s.length > maxLen) {
+        pushOversizedSentence(s);
       } else {
         current = s;
       }
     } else {
-      current = (current + ' ' + s).trim();
+      current = candidate;
     }
   }
-  if (current) chunks.push(current.trim());
+  if (current) chunks.push(current);
   return chunks;
 }
 
@@ -1539,12 +1987,15 @@ export async function synthesizeSpeech(
 
     try {
       if (params.multiSpeaker && params.model === 'gemini-3.8-flash-tts' && params.speaker2Text?.trim()) {
+        if (params.text.length > 6000 || params.speaker2Text.length > 6000) {
+          throw new Error('Dual-speaker scripts support up to 6,000 characters per speaker without truncation.');
+        }
         const interaction = await client.interactions.create({
           model: 'gemini-3.8-flash-tts',
           input: [
             {
               type: 'text',
-              text: params.text.slice(0, 2000),
+              text: params.text.trim(),
               annotations: [
                 {
                   type: 'speech_metadata',
@@ -1555,7 +2006,7 @@ export async function synthesizeSpeech(
             },
             {
               type: 'text',
-              text: params.speaker2Text.slice(0, 2000),
+              text: params.speaker2Text.trim(),
               annotations: [
                 {
                   type: 'speech_metadata',
@@ -1592,7 +2043,7 @@ export async function synthesizeSpeech(
         };
       }
 
-      const chunks = splitTextIntoSafeChunks(params.text.slice(0, 6000), 1100);
+      const chunks = splitTextIntoSafeChunks(params.text, 1100);
       const wavBuffers: Buffer[] = [];
       for (const chunk of chunks) {
         const interaction = await client.interactions.create({
@@ -1651,30 +2102,49 @@ export async function synthesizeSpeech(
     if (!creds || !creds.verified) {
       throw new Error('Save and verify your Hugging Face token in API Key Vault first.');
     }
-    const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${params.model}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${creds.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ inputs: params.text.slice(0, 1200) }),
-      signal: AbortSignal.timeout(90_000),
-    });
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      recordProviderUsage(uid, 'huggingface', params.model, { headers: resp.headers, status: resp.status });
-      throw new Error(formatUpstreamError('huggingface', resp.status, errText, resp.headers));
+    const chunks = splitTextIntoSafeChunks(params.text, 1100);
+    const audioParts: Buffer[] = [];
+    let ct = 'audio/wav';
+    let lastQuota: QuotaSnapshot | undefined;
+    for (const chunk of chunks) {
+      const resp = await fetch(`https://router.huggingface.co/hf-inference/models/${params.model}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${creds.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ inputs: chunk }),
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        recordProviderUsage(uid, 'huggingface', params.model, { headers: resp.headers, status: resp.status });
+        throw new Error(formatUpstreamError('huggingface', resp.status, errText, resp.headers));
+      }
+      lastQuota = recordProviderUsage(uid, 'huggingface', params.model, { headers: resp.headers, status: resp.status });
+      ct = resp.headers.get('content-type') || 'audio/wav';
+      const arrBuf = await resp.arrayBuffer();
+      audioParts.push(Buffer.from(arrBuf));
     }
-    const quota = recordProviderUsage(uid, 'huggingface', params.model, { headers: resp.headers, status: resp.status });
-    const arrBuf = await resp.arrayBuffer();
-    const ct = resp.headers.get('content-type') || 'audio/wav';
+    let combinedBuf: Buffer;
+    if (audioParts.length === 1) {
+      combinedBuf = audioParts[0];
+    } else if (ct.includes('wav')) {
+      combinedBuf = mergeWavBuffers(audioParts);
+    } else if (ct.includes('mpeg') || ct.includes('mp3')) {
+      combinedBuf = Buffer.concat(audioParts);
+    } else {
+      throw new Error(
+        `This Hugging Face speech model returned ${ct}, which cannot be merged cleanly past 1,100 characters. Shorten the clip or switch to Free Neural / Gemini TTS.`,
+      );
+    }
     return {
-      audioBase64: Buffer.from(arrBuf).toString('base64'),
+      audioBase64: combinedBuf.toString('base64'),
       mimeType: ct,
       provider: 'huggingface',
       model: params.model,
       usedByok: true,
-      quota,
+      quota: lastQuota || recordProviderUsage(uid, 'huggingface', params.model, { status: 200 }),
     };
   }
 

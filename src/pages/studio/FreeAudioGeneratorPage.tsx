@@ -36,8 +36,9 @@ import {
   type NeuralVoiceInfo,
   type TtsTonePreset,
 } from '../../lib/videoPipeline';
+import { TTS_SINGLE_MAX_CHARS } from '../../../shared/studioLimits';
 
-const MAX_TEXT_CHARS = 8000;
+const MAX_TEXT_CHARS = TTS_SINGLE_MAX_CHARS;
 
 function base64ToBlob(b64: string, mimeType: string): Blob {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -251,11 +252,13 @@ export function FreeAudioGeneratorPage() {
 
       const mime = res.mimeType || 'audio/mpeg';
       const blob = base64ToBlob(res.audioBase64, mime);
+      const durationSec = await measureBlobAudioDuration(blob).catch(() => 0);
       const url = URL.createObjectURL(blob);
-      const durationSec = await measureBlobAudioDuration(blob);
-
+      setAudioUrl((prevUrl) => {
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        return url;
+      });
       setAudioBlob(blob);
-      setAudioUrl(url);
       setAudioDuration(durationSec);
       setPlaying(false);
       setGeneratedMeta(`${selectedLanguage} · ${selectedVoice}${durationSec ? ` · ${durationSec.toFixed(1)}s` : ''}`);
@@ -664,7 +667,7 @@ export function FreeAudioGeneratorPage() {
               <span>{generating ? 'Generating MP3...' : 'Generate Free MP3 Audio'}</span>
             </button>
             <span className="text-xs text-slate-500 dark:text-slate-400">
-              Max 10 MB document upload · Image OCR runs automatically on PNG/JPEG/WebP
+              Max 10 MB documents (PDF/DOCX/TXT) · Max 8 MB OCR images (PNG/JPEG/WebP)
             </span>
           </div>
         </form>

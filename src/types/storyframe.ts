@@ -16,6 +16,68 @@ export type QuotaWindowType = 'rpm' | 'rpd' | 'monthly' | 'neurons_daily' | 'tpm
 export type ProjectType = 'story' | 'document' | 'storyboard' | 'comic' | 'image' | 'audio' | 'video';
 export type SourceFidelity = 'faithful' | 'creative';
 
+export type BookPageSize = 'a4' | 'a5' | '6x9' | 'letter';
+export type BookFontFamily = 'serif' | 'sans' | 'mono';
+export type BookImagePosition = 'top' | 'bottom' | 'split' | 'full';
+export type BookChapterLength = 'Short' | 'Medium' | 'Long';
+
+export interface BookLayoutSettings {
+  pageSize: BookPageSize;
+  fontFamily: BookFontFamily;
+  fontSizePt: number;
+  marginPt: number;
+  lineHeight: number;
+  paragraphSpacingPt: number;
+  showPageNumbers: boolean;
+  showHeaders: boolean;
+  showToc: boolean;
+  includeCoverPage: boolean;
+  includeCopyrightPage: boolean;
+  includeDedicationPage: boolean;
+  includePrefacePage: boolean;
+  includeBackMatter: boolean;
+  chapterStartNewPage: boolean;
+}
+
+export interface BookDocumentMeta {
+  subtitle: string;
+  authorName: string;
+  copyrightText: string;
+  dedication: string;
+  preface: string;
+  acknowledgements: string;
+  authorBio: string;
+  backCoverBlurb: string;
+  genre: string;
+  perspective: string;
+  chapterLength: BookChapterLength;
+  setting: string;
+  middleArc: string;
+  bookEndingText: string;
+  coverMediaAssetId?: string;
+  coverAttribution?: StockImageAttribution;
+  selectedProvider?: string;
+  selectedModel?: string;
+  layout: BookLayoutSettings;
+}
+
+export interface BookChapter {
+  id: string;
+  chapterNumber: number;
+  title: string;
+  summary: string;
+  keyEvents: string;
+  content: string;
+  authorNotes: string;
+  imagePrompt: string;
+  mediaAssetId?: string;
+  imageAttribution?: StockImageAttribution;
+  imagePosition: BookImagePosition;
+  imageCaption: string;
+  characters: string[];
+  revision?: number;
+}
+
 export interface CharacterItem {
   name: string;
   role: string;
@@ -137,6 +199,9 @@ export interface VideoSettings {
   fullStoryAudioName?: string;
   audioMixMode?: 'per_scene' | 'full_story' | 'both';
   autoFitDurations?: boolean;
+  renderEngine?: 'auto' | 'server' | 'browser';
+  resolutionPreset?: '720p' | '1080p';
+  fps?: 24 | 30;
 }
 
 export interface StoryProject {
@@ -166,11 +231,34 @@ export interface StoryProject {
     model: string;
     usedByok?: boolean;
   };
+  bookSchemaVersion?: number;
+  bookMeta?: BookDocumentMeta;
+  bookChapters?: BookChapter[];
   wordCount: number;
   sceneCount: number;
   version: number;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type ProjectSyncStatus = 'synced' | 'saving' | 'saved_local' | 'syncing' | 'failed' | 'conflict';
+
+export interface ProjectConflictInfo {
+  reason: 'cloud_newer' | 'legacy_richer_local';
+  cloudProject: StoryProject;
+  localUpdatedAt: number;
+  cloudSummary: string;
+  localSummary: string;
+}
+
+export interface ProjectSyncInfo {
+  status: ProjectSyncStatus;
+  dirty: boolean;
+  localRevision: number;
+  cloudRevision: number;
+  lastSyncedAt?: string;
+  lastError?: string;
+  conflict?: ProjectConflictInfo;
 }
 
 export interface ProjectVersion {
@@ -181,7 +269,18 @@ export interface ProjectVersion {
   title: string;
   summary?: string;
   storyBody?: string;
+  beginning?: string;
+  mainEvents?: string;
+  climax?: string;
+  ending?: string;
+  characters?: CharacterItem[];
   scenes?: SceneItem[];
+  comicPages?: ComicPage[];
+  videoSettings?: VideoSettings;
+  providerMeta?: StoryProject['providerMeta'];
+  bookSchemaVersion?: number;
+  bookMeta?: BookDocumentMeta;
+  chapters?: BookChapter[];
   note?: string;
   createdAt?: unknown;
 }

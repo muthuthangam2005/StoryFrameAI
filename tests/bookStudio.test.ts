@@ -119,34 +119,51 @@ describe('Book Studio — Model Serialization, 40 Chapters & Legacy Fallback', (
     expect(BOOK_PAGE_SIZES.letter.widthPt).toBe(612);
   });
 
-  it('serializes and parses BookDocumentMeta within Firestore 8000-char ending limit', () => {
-    const oversized: BookDocumentMeta = {
+  it('preserves full BookDocumentMeta and long chapters without legacy raw truncation', () => {
+    const longPreface = 'P'.repeat(4000);
+    const longAck = 'A'.repeat(4000);
+    const longBlurb = 'C'.repeat(3000);
+    const full: BookDocumentMeta = {
       ...DEFAULT_BOOK_META,
       subtitle: 'A Very Long Subtitle',
       authorName: 'A. Author',
       copyrightText: '© 2026 A. Author',
-      dedication: 'D'.repeat(2000),
-      preface: 'P'.repeat(4000),
-      acknowledgements: 'A'.repeat(4000),
+      dedication: 'D'.repeat(1200),
+      preface: longPreface,
+      acknowledgements: longAck,
       authorBio: 'B'.repeat(2000),
-      backCoverBlurb: 'C'.repeat(3000),
+      backCoverBlurb: longBlurb,
       selectedProvider: 'openrouter',
       selectedModel: 'deepseek/deepseek-v4:free',
       layout: { ...DEFAULT_BOOK_LAYOUT, pageSize: 'a5', fontFamily: 'sans', fontSizePt: 12 },
     };
 
-    const encoded = serializeBookMeta(oversized);
+    const encoded = serializeBookMeta(full);
     expect(encoded.startsWith(BOOK_META_PREFIX)).toBe(true);
-    expect(encoded.length).toBeLessThanOrEqual(7800);
+    // No destructive 7,800-char truncation should cut off valid front/back matter JSON
+    expect(encoded.length).toBeGreaterThan(7800);
 
-    const parsed = parseBookMeta(makeProject({ ending: encoded }));
+    const parsed = parseBookMeta(makeProject({ bookMeta: full, ending: encoded }));
     expect(parsed.subtitle).toBe('A Very Long Subtitle');
     expect(parsed.authorName).toBe('A. Author');
+    expect(parsed.preface).toBe(longPreface);
+    expect(parsed.acknowledgements).toBe(longAck);
+    expect(parsed.backCoverBlurb).toBe(longBlurb);
     expect(parsed.selectedProvider).toBe('openrouter');
     expect(parsed.selectedModel).toBe('deepseek/deepseek-v4:free');
     expect(parsed.layout.pageSize).toBe('a5');
     expect(parsed.layout.fontFamily).toBe('sans');
     expect(parsed.layout.fontSizePt).toBe(12);
+
+    const longChapter = createBlankChapter(1, {
+      title: 'The Long Chapter',
+      summary: 'S'.repeat(1600),
+      keyEvents: 'E'.repeat(1000),
+      content: 'Long literary prose block. '.repeat(260), // > 6,500 chars
+    });
+    const roundTripped = scenesToChapters(chaptersToScenes([longChapter]));
+    expect(roundTripped[0].content.length).toBeGreaterThan(6000);
+    expect(roundTripped[0].keyEvents.length).toBe(1000);
   });
 
   it('round-trips up to 40 chapters cleanly via project.scenes', () => {
@@ -300,5 +317,77 @@ describe('Book Studio — PDF, Print PDF, DOCX, and EPUB Exporters', () => {
     expect(ch1).toContain('<strong>calm</strong>');
     expect(ch1).toContain('<blockquote>');
     expect(ch1).not.toContain('<Dawn>');
+
+    // Verify EPUB 3 stores uncompressed mimetype and honors language tags
+    const tamilBlob = await buildBookEpubBlob(
+      makeProject({ language: 'Tamil' }),
+      sampleChapters,
+      sampleMeta,
+      new Map(),
+    );
+    const tamilBytes = new Uint8Array(await tamilBlob.arrayBuffer());
+    const asciiHead = new TextDecoder().decode(tamilBytes.slice(0, 120));
+    expect(asciiHead).toContain('mimetypeapplication/epub+zip');
+    const tamilZip = await JSZip.loadAsync(tamilBytes);
+    const opf = await tamilZip.file('OEBPS/content.opf')?.async('string');
+    expect(opf).toContain('<dc:language>ta</dc:language>');
+  });
+
+  it('embeds bundled TTF fonts cleanly for Tamil, accented Latin, and 40-chapter multi-page TOC PDFs', async () => {
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const unicodeChapters = [
+      createBlankChapter(1, {
+        title: 'Café Naïve — தமிழ் கதை',
+        summary: 'Opening scene in Chennai & Paris.',
+        content: 'Elena ordered café crème and crème brûlée.\n\nகடல் அலைகள் அமைதியாக கரையைத் தொட்டன.',
+      }),
+    ];
+    const unicodePdf = await buildBookPdfBlob(
+      makeProject({ title: 'Café & தமிழ் Anthology', language: 'Tamil' }),
+      unicodeChapters,
+      { ...sampleMeta, layout: { ...DEFAULT_BOOK_LAYOUT, pageSize: 'a5' } },
+      new Map(),
+    );
+    const loadedUnicode = await pdfjs.getDocument({
+      data: new Uint8Array(await unicodePdf.arrayBuffer()),
+      verbosity: 0,
+    }).promise;
+    let extractedUnicode = '';
+    for (let p = 1; p <= loadedUnicode.numPages; p++) {
+      const page = await loadedUnicode.getPage(p);
+      const tc = await page.getTextContent();
+      extractedUnicode += tc.items.map((it) => ('str' in it ? it.str : '')).join(' ') + '\n';
+    }
+    expect(extractedUnicode).toContain('Elena');
+    expect(extractedUnicode).toMatch(/Caf[eé]/);
+    // Bundled NotoSansTamil glyphs extract rather than mangled Latin fallback garbage
+    expect(extractedUnicode).toMatch(/[\u0B80-\u0BFF]/);
+
+    // Verify 40-chapter multi-page TOC renders cleanly without overwriting page bottom
+    const fortyChapters = Array.from({ length: 40 }, (_, idx) =>
+      createBlankChapter(idx + 1, {
+        title: `Milestone Chapter ${idx + 1}`,
+        content: `Content of milestone chapter ${idx + 1}.`,
+      }),
+    );
+    const fortyPdf = await buildBookPdfBlob(
+      makeProject({ title: 'Forty Chapter Odyssey' }),
+      fortyChapters,
+      { ...sampleMeta, layout: { ...DEFAULT_BOOK_LAYOUT, showToc: true, pageSize: 'a5' } },
+      new Map(),
+    );
+    const loadedForty = await pdfjs.getDocument({
+      data: new Uint8Array(await fortyPdf.arrayBuffer()),
+      verbosity: 0,
+    }).promise;
+    let extractedForty = '';
+    for (let p = 1; p <= Math.min(8, loadedForty.numPages); p++) {
+      const page = await loadedForty.getPage(p);
+      const tc = await page.getTextContent();
+      extractedForty += tc.items.map((it) => ('str' in it ? it.str : '')).join(' ') + '\n';
+    }
+    expect(extractedForty).toContain('Milestone Chapter 1');
+    expect(extractedForty).toContain('Milestone Chapter 40');
+    expect(loadedForty.numPages).toBeGreaterThanOrEqual(42);
   });
 });

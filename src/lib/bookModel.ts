@@ -1,4 +1,22 @@
+import {
+  BOOK_CHAPTER_AUTHOR_NOTES_MAX,
+  BOOK_CHAPTER_CONTENT_MAX,
+  BOOK_CHAPTER_IMAGE_CAPTION_MAX,
+  BOOK_CHAPTER_IMAGE_PROMPT_MAX,
+  BOOK_CHAPTER_KEY_EVENTS_MAX,
+  BOOK_CHAPTER_SUMMARY_MAX,
+  BOOK_CHAPTER_TITLE_MAX,
+  BOOK_MAX_CHAPTERS,
+  BOOK_META_LIMITS,
+} from '../../shared/studioLimits';
 import type {
+  BookChapter,
+  BookChapterLength,
+  BookDocumentMeta,
+  BookFontFamily,
+  BookImagePosition,
+  BookLayoutSettings,
+  BookPageSize,
   CharacterItem,
   ComicPage,
   SceneItem,
@@ -6,10 +24,15 @@ import type {
   StoryProject,
 } from '../types/storyframe';
 
-export type BookPageSize = 'a4' | 'a5' | '6x9' | 'letter';
-export type BookFontFamily = 'serif' | 'sans' | 'mono';
-export type BookImagePosition = 'top' | 'bottom' | 'split' | 'full';
-export type BookChapterLength = 'Short' | 'Medium' | 'Long';
+export type {
+  BookChapter,
+  BookChapterLength,
+  BookDocumentMeta,
+  BookFontFamily,
+  BookImagePosition,
+  BookLayoutSettings,
+  BookPageSize,
+};
 
 export interface BookPageSizeSpec {
   id: BookPageSize;
@@ -70,27 +93,8 @@ export const BOOK_PAGE_SIZES: Record<BookPageSize, BookPageSizeSpec> = {
   },
 };
 
-export const BOOK_MAX_CHAPTERS = 40;
+export { BOOK_MAX_CHAPTERS };
 export const BOOK_META_PREFIX = '__STORYFRAME_BOOK_META_V1__:';
-const BOOK_META_MAX_LENGTH = 7800;
-
-export interface BookLayoutSettings {
-  pageSize: BookPageSize;
-  fontFamily: BookFontFamily;
-  fontSizePt: number;
-  marginPt: number;
-  lineHeight: number;
-  paragraphSpacingPt: number;
-  showPageNumbers: boolean;
-  showHeaders: boolean;
-  showToc: boolean;
-  includeCoverPage: boolean;
-  includeCopyrightPage: boolean;
-  includeDedicationPage: boolean;
-  includePrefacePage: boolean;
-  includeBackMatter: boolean;
-  chapterStartNewPage: boolean;
-}
 
 export const DEFAULT_BOOK_LAYOUT: BookLayoutSettings = {
   pageSize: '6x9',
@@ -110,28 +114,6 @@ export const DEFAULT_BOOK_LAYOUT: BookLayoutSettings = {
   chapterStartNewPage: true,
 };
 
-export interface BookDocumentMeta {
-  subtitle: string;
-  authorName: string;
-  copyrightText: string;
-  dedication: string;
-  preface: string;
-  acknowledgements: string;
-  authorBio: string;
-  backCoverBlurb: string;
-  genre: string;
-  perspective: string;
-  chapterLength: BookChapterLength;
-  setting: string;
-  middleArc: string;
-  bookEndingText: string;
-  coverMediaAssetId?: string;
-  coverAttribution?: StockImageAttribution;
-  selectedProvider?: string;
-  selectedModel?: string;
-  layout: BookLayoutSettings;
-}
-
 export const DEFAULT_BOOK_META: BookDocumentMeta = {
   subtitle: '',
   authorName: '',
@@ -149,22 +131,6 @@ export const DEFAULT_BOOK_META: BookDocumentMeta = {
   bookEndingText: '',
   layout: { ...DEFAULT_BOOK_LAYOUT },
 };
-
-export interface BookChapter {
-  id: string;
-  chapterNumber: number;
-  title: string;
-  summary: string;
-  keyEvents: string;
-  content: string;
-  authorNotes: string;
-  imagePrompt: string;
-  mediaAssetId?: string;
-  imageAttribution?: StockImageAttribution;
-  imagePosition: BookImagePosition;
-  imageCaption: string;
-  characters: string[];
-}
 
 export interface BookStarterTemplate {
   id: string;
@@ -300,15 +266,35 @@ export function createBlankChapter(
     imagePosition: 'top',
     imageCaption: '',
     characters: [],
+    revision: 1,
     ...overrides,
   };
 }
 
-export function renumberChapters(chapters: BookChapter[]): BookChapter[] {
-  return chapters.slice(0, BOOK_MAX_CHAPTERS).map((ch, idx) => ({
-    ...ch,
+export function normalizeChapter(ch: Partial<BookChapter>, idx: number): BookChapter {
+  const cleanTitle = (ch.title || `Chapter ${idx + 1}`).trim() || `Chapter ${idx + 1}`;
+  return {
+    id: (ch.id && /^[a-zA-Z0-9_-]{1,128}$/.test(ch.id) ? ch.id : `ch_${idx + 1}`),
     chapterNumber: idx + 1,
-  }));
+    title: cleanTitle.slice(0, BOOK_CHAPTER_TITLE_MAX),
+    summary: (ch.summary || '').slice(0, BOOK_CHAPTER_SUMMARY_MAX),
+    keyEvents: (ch.keyEvents || '').slice(0, BOOK_CHAPTER_KEY_EVENTS_MAX),
+    content: (ch.content || '').slice(0, BOOK_CHAPTER_CONTENT_MAX),
+    authorNotes: (ch.authorNotes || '').slice(0, BOOK_CHAPTER_AUTHOR_NOTES_MAX),
+    imagePrompt: (ch.imagePrompt || '').slice(0, BOOK_CHAPTER_IMAGE_PROMPT_MAX),
+    ...(ch.mediaAssetId ? { mediaAssetId: ch.mediaAssetId.slice(0, 160) } : {}),
+    ...(ch.imageAttribution ? { imageAttribution: ch.imageAttribution } : {}),
+    imagePosition: normalizeImagePosition(ch.imagePosition),
+    imageCaption: (ch.imageCaption || '').slice(0, BOOK_CHAPTER_IMAGE_CAPTION_MAX),
+    characters: Array.isArray(ch.characters)
+      ? ch.characters.slice(0, 20).map((c) => String(c).slice(0, 80))
+      : [],
+    revision: Math.max(1, Math.round(ch.revision || 1)),
+  };
+}
+
+export function renumberChapters(chapters: BookChapter[]): BookChapter[] {
+  return chapters.slice(0, BOOK_MAX_CHAPTERS).map((ch, idx) => normalizeChapter(ch, idx));
 }
 
 function normalizeImagePosition(raw?: string): BookImagePosition {
@@ -318,36 +304,41 @@ function normalizeImagePosition(raw?: string): BookImagePosition {
 
 export function scenesToChapters(scenes?: SceneItem[]): BookChapter[] {
   if (!scenes || scenes.length === 0) return [];
-  return scenes.slice(0, BOOK_MAX_CHAPTERS).map((sc, idx) => ({
-    id: sc.id || `ch_${idx + 1}`,
-    chapterNumber: idx + 1,
-    title: sc.title || `Chapter ${idx + 1}`,
-    summary: sc.description || '',
-    keyEvents: sc.location || '',
-    content: sc.narration || '',
-    authorNotes: sc.dialogue || '',
-    imagePrompt: sc.imagePrompt || '',
-    mediaAssetId: sc.mediaAssetId,
-    imageAttribution: sc.imageAttribution,
-    imagePosition: normalizeImagePosition(sc.cameraAngle),
-    imageCaption: sc.visualComposition || '',
-    characters: Array.isArray(sc.characters) ? sc.characters : [],
-  }));
+  return scenes.slice(0, BOOK_MAX_CHAPTERS).map((sc, idx) =>
+    normalizeChapter(
+      {
+        id: sc.id || `ch_${idx + 1}`,
+        chapterNumber: idx + 1,
+        title: sc.title || `Chapter ${idx + 1}`,
+        summary: sc.description || '',
+        keyEvents: sc.location || '',
+        content: sc.narration || '',
+        authorNotes: sc.dialogue || '',
+        imagePrompt: sc.imagePrompt || '',
+        mediaAssetId: sc.mediaAssetId,
+        imageAttribution: sc.imageAttribution,
+        imagePosition: normalizeImagePosition(sc.cameraAngle),
+        imageCaption: sc.visualComposition || '',
+        characters: Array.isArray(sc.characters) ? sc.characters : [],
+      },
+      idx,
+    ),
+  );
 }
 
 export function chaptersToScenes(chapters: BookChapter[]): SceneItem[] {
   return renumberChapters(chapters).map((ch, idx) => ({
     id: ch.id || `ch_${idx + 1}`,
     sceneNumber: idx + 1,
-    title: (ch.title || `Chapter ${idx + 1}`).slice(0, 160),
-    description: (ch.summary || '').slice(0, 2000),
-    characters: (ch.characters || []).slice(0, 12),
-    location: (ch.keyEvents || '').slice(0, 2000),
-    cameraAngle: ch.imagePosition || 'top',
-    visualComposition: (ch.imageCaption || '').slice(0, 400),
-    dialogue: (ch.authorNotes || '').slice(0, 2000),
-    narration: (ch.content || '').slice(0, 24000),
-    imagePrompt: (ch.imagePrompt || '').slice(0, 2000),
+    title: ch.title.slice(0, 160),
+    description: ch.summary,
+    characters: ch.characters.slice(0, 12),
+    location: ch.keyEvents,
+    cameraAngle: ch.imagePosition,
+    visualComposition: ch.imageCaption,
+    dialogue: ch.authorNotes,
+    narration: ch.content,
+    imagePrompt: ch.imagePrompt,
     durationSec: 10,
     ...(ch.mediaAssetId ? { mediaAssetId: ch.mediaAssetId } : {}),
     ...(ch.imageAttribution ? { imageAttribution: ch.imageAttribution } : {}),
@@ -359,29 +350,38 @@ function legacyComicPagesToChapters(pages: ComicPage[]): BookChapter[] {
     let imagePosition: BookImagePosition = 'top';
     if (p.bookLayout === 'split') imagePosition = 'split';
     else if (p.bookLayout === 'full_image' || p.bookLayout === 'cover') imagePosition = 'full';
-    return {
-      id: p.id || `legacy_ch_${idx + 1}`,
-      chapterNumber: idx + 1,
-      title: p.title || (idx === 0 ? 'Cover / Chapter 1' : `Chapter ${idx + 1}`),
-      summary: p.caption || '',
-      keyEvents: '',
-      content: p.bodyText || '',
-      authorNotes: '',
-      imagePrompt: p.imagePrompt || '',
-      mediaAssetId: p.mediaAssetId,
-      imageAttribution: p.imageAttribution,
-      imagePosition,
-      imageCaption: p.caption || '',
-      characters: [],
-    };
+    return normalizeChapter(
+      {
+        id: p.id || `legacy_ch_${idx + 1}`,
+        chapterNumber: idx + 1,
+        title: p.title || (idx === 0 ? 'Cover / Chapter 1' : `Chapter ${idx + 1}`),
+        summary: p.caption || '',
+        keyEvents: '',
+        content: p.bodyText || '',
+        authorNotes: '',
+        imagePrompt: p.imagePrompt || '',
+        mediaAssetId: p.mediaAssetId,
+        imageAttribution: p.imageAttribution,
+        imagePosition,
+        imageCaption: p.caption || '',
+        characters: [],
+      },
+      idx,
+    );
   });
 }
 
 /**
- * Reads chapters from `project.scenes` (up to 40) or gracefully migrates legacy `comicPages`.
+ * Reads chapters in priority order:
+ * 1. Full V2 `bookChapters` (subcollection `/projects/{id}/chapters/{chId}`)
+ * 2. Legacy `scenes`
+ * 3. Legacy `comicPages`
  */
 export function readBookChapters(project: StoryProject | null | undefined): BookChapter[] {
   if (!project) return [];
+  if (project.bookChapters && project.bookChapters.length > 0) {
+    return renumberChapters(project.bookChapters);
+  }
   if (project.scenes && project.scenes.length > 0) {
     return scenesToChapters(project.scenes);
   }
@@ -391,94 +391,181 @@ export function readBookChapters(project: StoryProject | null | undefined): Book
   return [createBlankChapter(1, { title: 'Chapter 1' })];
 }
 
-export function serializeBookMeta(meta: BookDocumentMeta): string {
-  const payload = JSON.stringify(meta);
-  const full = `${BOOK_META_PREFIX}${payload}`;
-  if (full.length <= BOOK_META_MAX_LENGTH) return full;
-
-  // Progressively trim long optional prose fields so Firestore's 8000-char limit is never exceeded
-  const trimmed: BookDocumentMeta = {
-    ...meta,
-    preface: meta.preface.slice(0, 900),
-    acknowledgements: meta.acknowledgements.slice(0, 700),
-    authorBio: meta.authorBio.slice(0, 500),
-    backCoverBlurb: meta.backCoverBlurb.slice(0, 700),
-    dedication: meta.dedication.slice(0, 350),
-    setting: meta.setting.slice(0, 600),
-    middleArc: meta.middleArc.slice(0, 500),
-    bookEndingText: meta.bookEndingText.slice(0, 500),
-  };
-  const second = `${BOOK_META_PREFIX}${JSON.stringify(trimmed)}`;
-  if (second.length <= BOOK_META_MAX_LENGTH) return second;
-
-  const compact: BookDocumentMeta = {
-    ...trimmed,
-    preface: trimmed.preface.slice(0, 300),
-    acknowledgements: trimmed.acknowledgements.slice(0, 200),
-    backCoverBlurb: trimmed.backCoverBlurb.slice(0, 250),
-  };
-  return `${BOOK_META_PREFIX}${JSON.stringify(compact)}`.slice(0, BOOK_META_MAX_LENGTH);
-}
-
-export function parseBookMeta(project: StoryProject | null | undefined): BookDocumentMeta {
+export function normalizeBookMeta(
+  raw?: Partial<BookDocumentMeta> | null,
+  fallbackProject?: StoryProject | null,
+): BookDocumentMeta {
   const base: BookDocumentMeta = {
     ...DEFAULT_BOOK_META,
     layout: { ...DEFAULT_BOOK_LAYOUT },
   };
-  if (!project) return base;
+  const src = raw || {};
+  const rawLayout = (src.layout || {}) as Partial<BookLayoutSettings>;
+  const pageSize: BookPageSize =
+    rawLayout.pageSize && rawLayout.pageSize in BOOK_PAGE_SIZES
+      ? rawLayout.pageSize
+      : DEFAULT_BOOK_LAYOUT.pageSize;
+  const fontFamily: BookFontFamily =
+    rawLayout.fontFamily === 'sans' || rawLayout.fontFamily === 'mono' ? rawLayout.fontFamily : 'serif';
 
+  const normalized: BookDocumentMeta = {
+    subtitle: String(src.subtitle ?? base.subtitle).slice(0, BOOK_META_LIMITS.subtitle),
+    authorName: String(src.authorName ?? base.authorName).slice(0, BOOK_META_LIMITS.authorName),
+    copyrightText: String(src.copyrightText ?? base.copyrightText).slice(0, BOOK_META_LIMITS.copyrightText),
+    dedication: String(src.dedication ?? base.dedication).slice(0, BOOK_META_LIMITS.dedication),
+    preface: String(src.preface ?? base.preface).slice(0, BOOK_META_LIMITS.preface),
+    acknowledgements: String(src.acknowledgements ?? base.acknowledgements).slice(0, BOOK_META_LIMITS.acknowledgements),
+    authorBio: String(src.authorBio ?? base.authorBio).slice(0, BOOK_META_LIMITS.authorBio),
+    backCoverBlurb: String(src.backCoverBlurb ?? base.backCoverBlurb).slice(0, BOOK_META_LIMITS.backCoverBlurb),
+    genre: String(src.genre ?? fallbackProject?.style ?? base.genre).slice(0, BOOK_META_LIMITS.genre),
+    perspective: String(src.perspective ?? base.perspective).slice(0, BOOK_META_LIMITS.perspective),
+    chapterLength:
+      src.chapterLength === 'Short' || src.chapterLength === 'Long' ? src.chapterLength : 'Medium',
+    setting: String(src.setting ?? base.setting).slice(0, BOOK_META_LIMITS.setting),
+    middleArc: String(src.middleArc ?? base.middleArc).slice(0, BOOK_META_LIMITS.middleArc),
+    bookEndingText: String(src.bookEndingText ?? base.bookEndingText).slice(0, BOOK_META_LIMITS.bookEndingText),
+    ...(src.coverMediaAssetId ? { coverMediaAssetId: String(src.coverMediaAssetId).slice(0, BOOK_META_LIMITS.coverMediaAssetId) } : {}),
+    ...(src.coverAttribution ? { coverAttribution: sanitizeAttributionForStorage(src.coverAttribution) } : {}),
+    ...(src.selectedProvider || fallbackProject?.providerMeta?.provider
+      ? { selectedProvider: String(src.selectedProvider || fallbackProject?.providerMeta?.provider).slice(0, BOOK_META_LIMITS.selectedProvider) }
+      : {}),
+    ...(src.selectedModel || fallbackProject?.providerMeta?.model
+      ? { selectedModel: String(src.selectedModel || fallbackProject?.providerMeta?.model).slice(0, BOOK_META_LIMITS.selectedModel) }
+      : {}),
+    layout: {
+      pageSize,
+      fontFamily,
+      fontSizePt: clamp(rawLayout.fontSizePt, 8, 18, DEFAULT_BOOK_LAYOUT.fontSizePt),
+      marginPt: clamp(rawLayout.marginPt, 24, 96, DEFAULT_BOOK_LAYOUT.marginPt),
+      lineHeight: clamp(rawLayout.lineHeight, 1.15, 2.2, DEFAULT_BOOK_LAYOUT.lineHeight),
+      paragraphSpacingPt: clamp(
+        rawLayout.paragraphSpacingPt,
+        2,
+        24,
+        DEFAULT_BOOK_LAYOUT.paragraphSpacingPt,
+      ),
+      showPageNumbers: rawLayout.showPageNumbers ?? DEFAULT_BOOK_LAYOUT.showPageNumbers,
+      showHeaders: rawLayout.showHeaders ?? DEFAULT_BOOK_LAYOUT.showHeaders,
+      showToc: rawLayout.showToc ?? DEFAULT_BOOK_LAYOUT.showToc,
+      includeCoverPage: rawLayout.includeCoverPage ?? DEFAULT_BOOK_LAYOUT.includeCoverPage,
+      includeCopyrightPage: rawLayout.includeCopyrightPage ?? DEFAULT_BOOK_LAYOUT.includeCopyrightPage,
+      includeDedicationPage: rawLayout.includeDedicationPage ?? DEFAULT_BOOK_LAYOUT.includeDedicationPage,
+      includePrefacePage: rawLayout.includePrefacePage ?? DEFAULT_BOOK_LAYOUT.includePrefacePage,
+      includeBackMatter: rawLayout.includeBackMatter ?? DEFAULT_BOOK_LAYOUT.includeBackMatter,
+      chapterStartNewPage: rawLayout.chapterStartNewPage ?? DEFAULT_BOOK_LAYOUT.chapterStartNewPage,
+    },
+  };
+
+  return normalized;
+}
+
+export function sanitizeAttributionForStorage(attr: StockImageAttribution): StockImageAttribution {
+  const clean: StockImageAttribution = {
+    provider: attr.provider === 'unsplash' ? 'unsplash' : 'pixabay',
+    externalId: String(attr.externalId || '').slice(0, 120),
+    originalUrl: String(attr.originalUrl || '').slice(0, 1200),
+    photographer: String(attr.photographer || 'Creator').slice(0, 160),
+    photographerUrl: String(attr.photographerUrl || '').slice(0, 1000),
+    pageUrl: String(attr.pageUrl || '').slice(0, 1000),
+    sourceName: String(attr.sourceName || (attr.provider === 'unsplash' ? 'Unsplash' : 'Pixabay')).slice(0, 80),
+    sourceUrl: String(attr.sourceUrl || '').slice(0, 300),
+    licenseNote: String(attr.licenseNote || '').slice(0, 300),
+    cachedAt: String(attr.cachedAt || new Date().toISOString()).slice(0, 64),
+  };
+  if (attr.thumbnailUrl) clean.thumbnailUrl = String(attr.thumbnailUrl).slice(0, 1200);
+  if (attr.downloadLocation) clean.downloadLocation = String(attr.downloadLocation).slice(0, 1000);
+  if (attr.expiresAt) clean.expiresAt = String(attr.expiresAt).slice(0, 64);
+  return clean;
+}
+
+/**
+ * Legacy helper preserved only so V1 readers remain compatible; V2 projects persist structured `project.bookMeta`
+ * without truncating serialized JSON.
+ */
+export function serializeBookMeta(meta: BookDocumentMeta): string {
+  const clean = normalizeBookMeta(meta);
+  return `${BOOK_META_PREFIX}${JSON.stringify(clean)}`;
+}
+
+export function parseBookMeta(project: StoryProject | null | undefined): BookDocumentMeta {
+  if (!project) {
+    return normalizeBookMeta(null, null);
+  }
+  if (project.bookMeta && typeof project.bookMeta === 'object') {
+    return normalizeBookMeta(project.bookMeta, project);
+  }
   const rawEnding = project.ending || '';
   if (rawEnding.startsWith(BOOK_META_PREFIX)) {
     try {
       const parsed = JSON.parse(rawEnding.slice(BOOK_META_PREFIX.length)) as Partial<BookDocumentMeta>;
       if (parsed && typeof parsed === 'object') {
-        const rawLayout = (parsed.layout || {}) as Partial<BookLayoutSettings>;
-        const pageSize: BookPageSize =
-          rawLayout.pageSize && rawLayout.pageSize in BOOK_PAGE_SIZES
-            ? rawLayout.pageSize
-            : DEFAULT_BOOK_LAYOUT.pageSize;
-        const fontFamily: BookFontFamily =
-          rawLayout.fontFamily === 'sans' || rawLayout.fontFamily === 'mono'
-            ? rawLayout.fontFamily
-            : 'serif';
-        return {
-          ...base,
-          ...parsed,
-          chapterLength:
-            parsed.chapterLength === 'Short' || parsed.chapterLength === 'Long'
-              ? parsed.chapterLength
-              : 'Medium',
-          selectedProvider: parsed.selectedProvider || project.providerMeta?.provider,
-          selectedModel: parsed.selectedModel || project.providerMeta?.model,
-          layout: {
-            ...DEFAULT_BOOK_LAYOUT,
-            ...rawLayout,
-            pageSize,
-            fontFamily,
-            fontSizePt: clamp(rawLayout.fontSizePt, 8, 18, DEFAULT_BOOK_LAYOUT.fontSizePt),
-            marginPt: clamp(rawLayout.marginPt, 24, 96, DEFAULT_BOOK_LAYOUT.marginPt),
-            lineHeight: clamp(rawLayout.lineHeight, 1.15, 2.2, DEFAULT_BOOK_LAYOUT.lineHeight),
-            paragraphSpacingPt: clamp(
-              rawLayout.paragraphSpacingPt,
-              2,
-              24,
-              DEFAULT_BOOK_LAYOUT.paragraphSpacingPt,
-            ),
-          },
-        };
+        return normalizeBookMeta(parsed, project);
       }
     } catch {
-      // Fallback to defaults if malformed
+      // Fallback safely if legacy string was damaged
     }
   }
+  return normalizeBookMeta(
+    {
+      genre: project.style || DEFAULT_BOOK_META.genre,
+      bookEndingText: rawEnding.slice(0, BOOK_META_LIMITS.bookEndingText),
+    },
+    project,
+  );
+}
 
+export interface ProjectContentMetrics {
+  chapterCount: number;
+  totalContentChars: number;
+  totalKeyEventsChars: number;
+  totalNotesChars: number;
+  metaChars: number;
+  totalScore: number;
+}
+
+export function measureProjectContentCompleteness(proj: StoryProject | null | undefined): ProjectContentMetrics {
+  if (!proj) {
+    return { chapterCount: 0, totalContentChars: 0, totalKeyEventsChars: 0, totalNotesChars: 0, metaChars: 0, totalScore: 0 };
+  }
+  const chapters = readBookChapters(proj);
+  const totalContentChars = chapters.reduce((acc, ch) => acc + (ch.content || '').length, 0);
+  const totalKeyEventsChars = chapters.reduce((acc, ch) => acc + (ch.keyEvents || '').length, 0);
+  const totalNotesChars = chapters.reduce((acc, ch) => acc + (ch.authorNotes || '').length + (ch.summary || '').length, 0);
+  const meta = parseBookMeta(proj);
+  const metaChars =
+    (meta.preface?.length || 0) +
+    (meta.acknowledgements?.length || 0) +
+    (meta.backCoverBlurb?.length || 0) +
+    (meta.dedication?.length || 0) +
+    (meta.setting?.length || 0);
+  const sceneTextChars = (proj.scenes || []).reduce(
+    (acc, sc) => acc + (sc.narration?.length || 0) + (sc.description?.length || 0) + (sc.dialogue?.length || 0),
+    0,
+  );
+  const totalScore = totalContentChars + totalKeyEventsChars + totalNotesChars + metaChars + sceneTextChars + (proj.storyBody?.length || 0);
   return {
-    ...base,
-    genre: project.style || base.genre,
-    bookEndingText: rawEnding,
-    selectedProvider: project.providerMeta?.provider,
-    selectedModel: project.providerMeta?.model,
+    chapterCount: chapters.length,
+    totalContentChars,
+    totalKeyEventsChars,
+    totalNotesChars,
+    metaChars,
+    totalScore,
   };
+}
+
+/**
+ * Returns true if the local draft contains measurably more chapter prose, key events, or metadata than the
+ * cloud document (for instance after a legacy 1200/160-character cloud truncation), so refresh never silently
+ * discards richer local work.
+ */
+export function isLocalProjectRicherThanCloud(localProj: StoryProject, cloudProj: StoryProject): boolean {
+  const localM = measureProjectContentCompleteness(localProj);
+  const cloudM = measureProjectContentCompleteness(cloudProj);
+  if (localM.chapterCount > cloudM.chapterCount && localM.totalScore > cloudM.totalScore) return true;
+  if (localM.totalContentChars > cloudM.totalContentChars + 50) return true;
+  if (localM.totalKeyEventsChars > cloudM.totalKeyEventsChars + 25) return true;
+  if (localM.metaChars > cloudM.metaChars + 100) return true;
+  return false;
 }
 
 function clamp(val: unknown, min: number, max: number, fallback: number): number {
@@ -559,11 +646,11 @@ export function replaceAllInBook(
   return { chapters: updated, replacements };
 }
 
-export function compileFullStoryBody(chapters: BookChapter[]): string {
-  return chapters
+export function compileFullStoryBody(chapters: BookChapter[], maxLength?: number): string {
+  const joined = chapters
     .map((ch) => `## ${ch.title}\n\n${ch.content}`.trim())
-    .join('\n\n')
-    .slice(0, 58000);
+    .join('\n\n');
+  return typeof maxLength === 'number' ? joined.slice(0, maxLength) : joined;
 }
 
 export function parseCharactersText(raw: string): CharacterItem[] {

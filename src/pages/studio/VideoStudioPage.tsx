@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Copy,
   Download,
   Film,
   GripVertical,
@@ -18,6 +22,8 @@ import {
   Play,
   Plus,
   Shuffle,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -44,9 +50,12 @@ import {
   type StoredMediaAsset,
 } from '../../lib/mediaDb';
 import {
+  computeFitToMaxDurationPlan,
   computeSceneTimeline,
   drawCompleteSceneFrame,
+  formatDurationClock,
   getIncludedScenes,
+  getServerRenderCapabilities,
   getVideoDimensions,
   isSceneIncluded,
   measureBlobAudioDuration,
@@ -54,11 +63,19 @@ import {
   renumberScenes,
   sanitizeDurationSec,
   shuffleScenes,
+  terminateActiveFfmpeg,
   type RenderProgress,
+  type ServerRenderCapabilities,
 } from '../../lib/videoPipeline';
+import {
+  SCENE_MAX_DURATION_SEC,
+  SCENE_MIN_DURATION_SEC,
+  VIDEO_MAX_DURATION_SEC,
+  VIDEO_MAX_SCENES,
+} from '../../../shared/studioLimits';
 import type { SceneItem, VideoSettings } from '../../types/storyframe';
 
-const MAX_VIDEO_SECONDS = 300;
+const MAX_VIDEO_SECONDS = VIDEO_MAX_DURATION_SEC;
 const LIB_PREFIX = 'lib::';
 
 interface PendingCropItem {
@@ -84,14 +101,23 @@ export function VideoStudioPage() {
   const [exportedVideoUrl, setExportedVideoUrl] = useState<string | null>(null);
   const [exportedBlob, setExportedBlob] = useState<Blob | null>(null);
   const [exportedSummary, setExportedSummary] = useState('');
+  const [savingToLibrary, setSavingToLibrary] = useState(false);
 
-  // Scene management UI state
+  // Scene management & rendering capabilities UI state
   const [expandedEditId, setExpandedEditId] = useState<string | null>(null);
   const [dragSceneId, setDragSceneId] = useState<string | null>(null);
   const [dragOverSceneId, setDragOverSceneId] = useState<string | null>(null);
   const [preShuffleOrder, setPreShuffleOrder] = useState<string[] | null>(null);
   const [cropQueue, setCropQueue] = useState<PendingCropItem[]>([]);
   const [cropQueueTotal, setCropQueueTotal] = useState(0);
+  const [sceneFilter, setSceneFilter] = useState<'all' | 'included' | 'excluded'>('all');
+  const [showAdvancedRender, setShowAdvancedRender] = useState(false);
+  const [fullStoryDurationSec, setFullStoryDurationSec] = useState(0);
+  const [serverCapabilities, setServerCapabilities] = useState<ServerRenderCapabilities>({
+    serverFfmpegAvailable: false,
+    maxScenes: VIDEO_MAX_SCENES,
+    maxDurationSec: VIDEO_MAX_DURATION_SEC,
+  });
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cancelRenderRef = useRef(false);
@@ -99,6 +125,10 @@ export function VideoStudioPage() {
   const previewSceneAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewFullAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewMusicRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    void getServerRenderCapabilities().then(setServerCapabilities);
+  }, []);
 
   const loadAssets = async (pid: string) => {
     const [projAssets, libAssets] = await Promise.all([
@@ -149,14 +179,40 @@ export function VideoStudioPage() {
     [mediaAssets],
   );
 
+  useEffect(() => {
+    const id = settings.fullStoryAudioAssetId;
+    if (!id) {
+      setFullStoryDurationSec(0);
+      return;
+    }
+    const found = audioAssets.find((a) => a.id === id);
+    if (!found) {
+      setFullStoryDurationSec(0);
+      return;
+    }
+    let cancelled = false;
+    void fetch(found.dataUrl)
+      .then((r) => r.blob())
+      .then((b) => measureBlobAudioDuration(b))
+      .then((sec) => {
+        if (!cancelled) setFullStoryDurationSec(sec || 0);
+      })
+      .catch(() => {
+        if (!cancelled) setFullStoryDurationSec(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.fullStoryAudioAssetId, audioAssets]);
+
   // Timeline strictly computed on included scenes so preview & render match exactly
   const timelineMeta = useMemo(() => {
     const durMap = new Map<string, number>();
     for (const sc of includedScenes) {
       if (sc.audioDurationSec && sc.audioDurationSec > 0) durMap.set(sc.id, sc.audioDurationSec);
     }
-    return computeSceneTimeline(includedScenes, durMap, 0, settings);
-  }, [includedScenes, settings]);
+    return computeSceneTimeline(includedScenes, durMap, fullStoryDurationSec, settings);
+  }, [includedScenes, fullStoryDurationSec, settings]);
 
   const entryBySceneId = useMemo(
     () => new Map(timelineMeta.entries.map((e) => [e.scene.id, e])),
@@ -174,16 +230,25 @@ export function VideoStudioPage() {
   }, [previewIdx, safePreviewIdx]);
 
   const totalSec = Math.round(timelineMeta.totalDurationSec);
+  const isOverDurationLimit = totalSec > MAX_VIDEO_SECONDS;
   const scenesWithAudioCount = includedScenes.filter((s) => Boolean(s.audioAssetId)).length;
   const hasFullStoryAudio = Boolean(
     settings.fullStoryAudioAssetId && audioAssets.some((a) => a.id === settings.fullStoryAudioAssetId),
   );
+  const filteredScenes = useMemo(() => {
+    if (sceneFilter === 'included') return scenes.filter(isSceneIncluded);
+    if (sceneFilter === 'excluded') return scenes.filter((s) => !isSceneIncluded(s));
+    return scenes;
+  }, [scenes, sceneFilter]);
 
   // Draw preview frame whenever selected included scene or visual settings change
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
-    const { w, h } = getVideoDimensions(settings.aspectRatio);
+    const { w, h } = getVideoDimensions(
+      settings.aspectRatio,
+      settings.resolutionPreset === '1080p' ? '1080p' : '720p',
+    );
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d');
@@ -320,6 +385,10 @@ export function VideoStudioPage() {
   };
 
   const addBlankScene = () => {
+    if (scenes.length >= VIDEO_MAX_SCENES) {
+      notify(`Maximum ${VIDEO_MAX_SCENES} frames reached. Delete or exclude a frame first.`, 'error');
+      return;
+    }
     const nextNum = scenes.length + 1;
     const created: SceneItem = {
       id: `sc_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -338,13 +407,65 @@ export function VideoStudioPage() {
     };
     updateActiveProject((prev) => ({ ...prev, scenes: renumberScenes([...(prev.scenes || []), created]) }), true);
     setExpandedEditId(created.id);
-    notify(`Added Scene ${nextNum}.`, 'success');
+    notify(`Added Scene ${nextNum} (${nextNum}/${VIDEO_MAX_SCENES}).`, 'success');
+  };
+
+  const duplicateScene = (sceneId: string) => {
+    if (scenes.length >= VIDEO_MAX_SCENES) {
+      notify(`Cannot duplicate: maximum ${VIDEO_MAX_SCENES} frames reached.`, 'error');
+      return;
+    }
+    const idx = scenes.findIndex((s) => s.id === sceneId);
+    if (idx < 0) return;
+    const source = scenes[idx];
+    const clone: SceneItem = {
+      ...source,
+      id: `sc_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: `${source.title} (Copy)`.slice(0, 120),
+    };
+    const next = [...scenes];
+    next.splice(idx + 1, 0, clone);
+    updateActiveProject((prev) => ({ ...prev, scenes: renumberScenes(next) }), true);
+    notify(`Duplicated "${source.title}".`, 'success');
+  };
+
+  const handleFitToMaxDuration = () => {
+    const durMap = new Map<string, number>();
+    for (const sc of includedScenes) {
+      if (sc.audioDurationSec && sc.audioDurationSec > 0) durMap.set(sc.id, sc.audioDurationSec);
+    }
+    const plan = computeFitToMaxDurationPlan(
+      scenes,
+      durMap,
+      fullStoryDurationSec,
+      settings,
+      MAX_VIDEO_SECONDS,
+    );
+    if (!plan.achievable) {
+      notify(
+        plan.reason || `Cannot automatically compress below ${formatDurationClock(MAX_VIDEO_SECONDS)}.`,
+        'error',
+      );
+      return;
+    }
+    updateActiveProject((prev) => ({ ...prev, scenes: plan.fittedScenes }), true);
+    setRenderError('');
+    notify(`Adjusted frame durations cleanly to ${formatDurationClock(plan.newTotalSec)} (within 10:00 limit).`, 'success');
   };
 
   const handleAddImageFrames = (files: FileList | null) => {
     if (!files || !files.length) return;
+    const remainingSlots = Math.max(0, VIDEO_MAX_SCENES - scenes.length);
+    if (remainingSlots <= 0) {
+      notify(`Maximum ${VIDEO_MAX_SCENES} frames reached.`, 'error');
+      return;
+    }
     const valid: PendingCropItem[] = [];
     for (const f of Array.from(files)) {
+      if (valid.length >= remainingSlots) {
+        notify(`Only ${remainingSlots} frame slot(s) left (max ${VIDEO_MAX_SCENES}). Extra files were skipped.`, 'info');
+        break;
+      }
       const err = validateImageUploadFile(f);
       if (err) {
         notify(`${f.name}: ${err}`, 'error');
@@ -640,12 +761,24 @@ export function VideoStudioPage() {
       setRenderError('Select at least one scene to include before rendering a video.');
       return;
     }
+    if (includedScenes.length > VIDEO_MAX_SCENES) {
+      setRenderError(`A single video export supports up to ${VIDEO_MAX_SCENES} scenes.`);
+      return;
+    }
     if (totalSec > MAX_VIDEO_SECONDS) {
-      setRenderError(`Estimated duration (${totalSec}s) exceeds the ${MAX_VIDEO_SECONDS}s browser memory limit.`);
+      setRenderError(
+        `Estimated duration (${formatDurationClock(totalSec)}) exceeds the 10:00 (${MAX_VIDEO_SECONDS}s) maximum. Shorten individual scenes or click "Fit to 10:00".`,
+      );
       return;
     }
     stopLivePreview();
     setRenderError('');
+    if (exportedVideoUrl) {
+      URL.revokeObjectURL(exportedVideoUrl);
+    }
+    setExportedVideoUrl(null);
+    setExportedBlob(null);
+    setExportedSummary('');
     setRendering(true);
     setProgress({ stage: 'preparing', message: 'Preparing scene timeline...', percent: 2 });
     cancelRenderRef.current = false;
@@ -661,12 +794,18 @@ export function VideoStudioPage() {
         onProgress: setProgress,
       });
 
+      if (cancelRenderRef.current) {
+        notify('MP4 rendering cancelled.', 'info');
+        return;
+      }
+
       const outUrl = URL.createObjectURL(result.blob);
       setExportedBlob(result.blob);
       setExportedVideoUrl(outUrl);
+      const engineLabel = result.engine === 'server' ? 'Server FFmpeg' : 'Browser FFmpeg.wasm';
       setExportedSummary(
-        `${result.sceneCount} selected scene${result.sceneCount === 1 ? '' : 's'} merged · ${result.totalDurationSec.toFixed(1)}s · ${
-          result.hasAudio ? 'Audio & Music Merged (AAC)' : 'Silent Video (no audio attached)'
+        `${result.sceneCount} scene${result.sceneCount === 1 ? '' : 's'} · ${formatDurationClock(result.totalDurationSec)} (${result.totalDurationSec.toFixed(1)}s) · ${engineLabel} · ${
+          result.hasAudio ? 'Audio & Music Merged (AAC)' : 'Silent Video'
         }`,
       );
       downloadBlob(result.blob, sanitizeFilename(activeProject.title, 'mp4'));
@@ -677,13 +816,42 @@ export function VideoStudioPage() {
         'success',
       );
     } catch (err) {
-      if (err instanceof Error && err.message === 'CANCELLED') {
+      if (cancelRenderRef.current || (err instanceof Error && err.message === 'CANCELLED')) {
         notify('MP4 rendering cancelled.', 'info');
       } else {
         setRenderError(err instanceof Error ? err.message : 'MP4 video rendering failed.');
       }
     } finally {
       setRendering(false);
+    }
+  };
+
+  const handleSaveVideoToLibrary = async () => {
+    if (!exportedBlob || !activeProject) return;
+    setSavingToLibrary(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not encode video asset.'));
+        reader.readAsDataURL(exportedBlob);
+      });
+      const fileName = sanitizeFilename(activeProject.title, 'mp4');
+      await saveMediaAsset({
+        id: `vid_${activeProject.id}_${Date.now()}`,
+        projectId: activeProject.id,
+        kind: 'video',
+        mimeType: 'video/mp4',
+        name: fileName,
+        dataUrl,
+        createdAt: new Date().toISOString(),
+      });
+      await loadAssets(activeProject.id);
+      notify(`Saved "${fileName}" to your Media Library.`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not save video to Media Library.', 'error');
+    } finally {
+      setSavingToLibrary(false);
     }
   };
 
@@ -694,8 +862,25 @@ export function VideoStudioPage() {
           <div>
             <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Video Studio</h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-              Arrange, shuffle, edit, select which frames to include, preview the exact sequence order, import Free Audio Library clips, and render a frame-exact MP4.
+              Arrange up to {VIDEO_MAX_SCENES} frames, customize scene durations up to 10:00 (600s), attach narration and music, and render an H.264 MP4.
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>
+                Frames: <strong className="text-slate-900 dark:text-white">{scenes.length}/{VIDEO_MAX_SCENES}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Included: <strong className="text-slate-900 dark:text-white">{includedScenes.length}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className={isOverDurationLimit ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
+                Duration: <strong>{formatDurationClock(totalSec)}</strong> / 10:00
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Encoder: {serverCapabilities.serverFfmpegAvailable ? 'Server Native FFmpeg' : 'Browser FFmpeg.wasm'}
+              </span>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <Link
@@ -710,6 +895,7 @@ export function VideoStudioPage() {
                 type="button"
                 onClick={() => {
                   cancelRenderRef.current = true;
+                  terminateActiveFfmpeg();
                 }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-rose-600 text-white whitespace-nowrap"
               >
@@ -719,9 +905,14 @@ export function VideoStudioPage() {
             ) : (
               <button
                 type="button"
-                disabled={!includedScenes.length}
+                disabled={!includedScenes.length || isOverDurationLimit}
                 onClick={() => void handleRenderMp4()}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40 whitespace-nowrap"
+                title={
+                  isOverDurationLimit
+                    ? 'Total duration exceeds 10:00. Click Fit to 10:00 or shorten frames first.'
+                    : 'Render & Export MP4'
+                }
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Film className="w-4 h-4" />
                 Render & Export MP4 ({includedScenes.length})
@@ -729,6 +920,30 @@ export function VideoStudioPage() {
             )}
           </div>
         </div>
+
+        {isOverDurationLimit && (
+          <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl border border-amber-500/50 bg-amber-500/10 text-sm text-amber-900 dark:text-amber-100">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">
+                  Estimated video length ({formatDurationClock(totalSec)} · {totalSec}s) exceeds the 10:00 (600s) limit
+                </div>
+                <p className="text-xs opacity-90 mt-0.5">
+                  Rendering is paused until total included duration is 10:00 or under. Exclude frames, reduce individual seconds, or auto-fit below.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleFitToMaxDuration}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Fit to 10:00
+            </button>
+          </div>
+        )}
 
         {renderError && (
           <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-500/10 text-sm text-rose-700 dark:text-rose-200">
@@ -752,7 +967,7 @@ export function VideoStudioPage() {
               />
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Encoding deterministically via FFmpeg.wasm — all {includedScenes.length} selected scenes and audio tracks merge frame-accurately.
+              Encoding via {progress.engine === 'server' ? 'Server Native FFmpeg' : 'Browser FFmpeg.wasm fallback'} — all {includedScenes.length} selected scenes and audio tracks merge frame-accurately.
             </p>
           </div>
         )}
@@ -761,7 +976,7 @@ export function VideoStudioPage() {
         <section className="rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold text-slate-900 dark:text-white tabular-nums">
-              Final Video Sequence Preview ({includedScenes.length} of {scenes.length} selected · ~{totalSec}s)
+              Final Video Sequence Preview ({includedScenes.length} of {scenes.length} selected · {formatDurationClock(totalSec)} / 10:00)
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
               Only frames shown in this strip will be rendered into the final MP4. Click any frame to jump.
@@ -890,16 +1105,27 @@ export function VideoStudioPage() {
                       <CheckCircle2 className="w-4 h-4" />
                       MP4 Ready — {exportedSummary}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        exportedBlob && downloadBlob(exportedBlob, sanitizeFilename(activeProject.title, 'mp4'))
-                      }
-                      className="inline-flex items-center gap-1 underline"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download MP4
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={savingToLibrary}
+                        onClick={() => void handleSaveVideoToLibrary()}
+                        className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 underline disabled:opacity-50"
+                      >
+                        <Film className="w-3.5 h-3.5" />
+                        {savingToLibrary ? 'Saving...' : 'Save to Media Library'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          exportedBlob && downloadBlob(exportedBlob, sanitizeFilename(activeProject.title, 'mp4'))
+                        }
+                        className="inline-flex items-center gap-1 underline"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download MP4
+                      </button>
+                    </div>
                   </div>
                   <video src={exportedVideoUrl} controls className="w-full rounded-lg max-h-64 bg-black" />
                 </div>
@@ -1085,6 +1311,70 @@ export function VideoStudioPage() {
                   </label>
                 </div>
               </div>
+              {/* Collapsible Advanced Rendering Settings */}
+              <div className="sm:col-span-2 pt-3 border-t border-slate-200 dark:border-[#242B3D]">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedRender((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-indigo-500"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Advanced Rendering Settings</span>
+                  </span>
+                  {showAdvancedRender ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+                {showAdvancedRender && (
+                  <div className="mt-3 grid sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-[#242B3D]">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Rendering Engine
+                      </label>
+                      <select
+                        value={settings.renderEngine || 'auto'}
+                        onChange={(e) =>
+                          updateSettings({ renderEngine: e.target.value as VideoSettings['renderEngine'] })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
+                      >
+                        <option value="auto">
+                          Auto ({serverCapabilities.serverFfmpegAvailable ? 'Server Native FFmpeg' : 'Browser Fallback'})
+                        </option>
+                        <option value="server">Server Native FFmpeg Only</option>
+                        <option value="browser">Browser FFmpeg.wasm Only</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Output Quality
+                      </label>
+                      <select
+                        value={settings.resolutionPreset || '720p'}
+                        onChange={(e) =>
+                          updateSettings({ resolutionPreset: e.target.value as VideoSettings['resolutionPreset'] })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
+                      >
+                        <option value="720p">720p HD (Recommended for 10 min)</option>
+                        <option value="1080p">1080p Full HD</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                        Frame Rate
+                      </label>
+                      <select
+                        value={String(settings.fps || 24)}
+                        onChange={(e) => updateSettings({ fps: Number(e.target.value) === 30 ? 30 : 24 })}
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
+                      >
+                        <option value="24">24 fps (Cinema)</option>
+                        <option value="30">30 fps (Smooth)</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1092,7 +1382,7 @@ export function VideoStudioPage() {
           <div className="lg:col-span-6 rounded-2xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums">
-                Scenes & Frames ({includedScenes.length}/{scenes.length} included)
+                Scenes & Frames ({includedScenes.length} included · {scenes.length}/{VIDEO_MAX_SCENES} total)
               </h2>
               <div className="flex flex-wrap items-center gap-1.5">
                 <label className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200 hover:border-cyan-500/60 cursor-pointer whitespace-nowrap">
@@ -1111,8 +1401,9 @@ export function VideoStudioPage() {
                 </label>
                 <button
                   type="button"
+                  disabled={scenes.length >= VIDEO_MAX_SCENES}
                   onClick={addBlankScene}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40 whitespace-nowrap"
                 >
                   <Plus className="w-3 h-3" />
                   <span>Add Scene</span>
@@ -1122,7 +1413,7 @@ export function VideoStudioPage() {
 
             {scenes.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pb-2 border-b border-slate-200 dark:border-[#242B3D]">
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => setAllIncluded(true)}
@@ -1137,7 +1428,21 @@ export function VideoStudioPage() {
                   >
                     Deselect All
                   </button>
-                  <span className="text-slate-400">Drag handle to reorder</span>
+                  <span className="text-slate-300 dark:text-slate-700">|</span>
+                  {(['all', 'included', 'excluded'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setSceneFilter(f)}
+                      className={`capitalize ${
+                        sceneFilter === f
+                          ? 'text-indigo-600 dark:text-cyan-400 font-semibold underline'
+                          : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
                 </div>
                 <div className="flex items-center gap-1.5">
                   {preShuffleOrder && (
@@ -1169,9 +1474,17 @@ export function VideoStudioPage() {
                   No frames yet. Add a blank scene or upload multiple images to build your video timeline.
                 </p>
               </div>
+            ) : filteredScenes.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                No {sceneFilter} scenes in this project.{' '}
+                <button type="button" onClick={() => setSceneFilter('all')} className="text-indigo-500 underline">
+                  Show All
+                </button>
+              </div>
             ) : (
               <div className="space-y-3 max-h-[680px] overflow-y-auto pr-1">
-                {scenes.map((sc, idx) => {
+                {filteredScenes.map((sc) => {
+                  const idx = scenes.findIndex((origin) => origin.id === sc.id);
                   const included = isSceneIncluded(sc);
                   const entry = entryBySceneId.get(sc.id);
                   const imgUrl = sc.mediaAssetId ? imageMap.get(sc.mediaAssetId) : undefined;
@@ -1264,6 +1577,15 @@ export function VideoStudioPage() {
                         <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
+                            onClick={() => duplicateScene(sc.id)}
+                            title="Duplicate frame"
+                            aria-label={`Duplicate ${sc.title}`}
+                            className="p-1 text-slate-500 hover:text-indigo-500"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setExpandedEditId(isExpanded ? null : sc.id)}
                             title={isExpanded ? 'Close editor' : 'Edit title, narration & dialogue'}
                             aria-label={`Edit ${sc.title}`}
@@ -1352,8 +1674,8 @@ export function VideoStudioPage() {
                           </span>
                           <input
                             type="number"
-                            min={2}
-                            max={180}
+                            min={SCENE_MIN_DURATION_SEC}
+                            max={SCENE_MAX_DURATION_SEC}
                             step={0.5}
                             value={sanitizeDurationSec(sc.durationSec, 6)}
                             onChange={(e) => updateScene(sc.id, { durationSec: sanitizeDurationSec(e.target.value, 6) })}

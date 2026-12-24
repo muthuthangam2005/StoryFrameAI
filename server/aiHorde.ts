@@ -1,4 +1,14 @@
 import { getVaultCredentials, redactApiSecrets } from './keyVault.ts';
+import {
+  claimHordeJobQuotaCharge,
+  deleteHordeJob,
+  getHordeDailyUsage,
+  getHordeJob,
+  getRuntimeSetting,
+  pruneExpiredHordeJobs,
+  setRuntimeSetting,
+  upsertHordeJob,
+} from './sqliteStore.ts';
 
 export const AI_HORDE_BASE_URL = 'https://aihorde.net/api/v2';
 export const AI_HORDE_ANONYMOUS_KEY = '0000000000';
@@ -153,44 +163,38 @@ interface TrackedJob {
   apiKeyUsed: string;
   counted: boolean;
   model: string;
-  prompt: string;
   createdAt: number;
 }
 
-let dailyFreeLimit = Math.max(
-  1,
-  Math.min(500, Number(process.env.AI_HORDE_DAILY_LIMIT) || DEFAULT_DAILY_FREE_LIMIT),
-);
-
-const dailyUsage = new Map<string, number>(); // key: `${uid}::${dateUtc}`
-const trackedJobs = new Map<string, TrackedJob>();
 let cachedModels: { items: AiHordeModelInfo[]; totalWorkers: number; fetchedAt: number; live: boolean } | null = null;
 
 function todayUtcKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function usageKey(uid: string, dateUtc = todayUtcKey()): string {
-  return `${uid}::${dateUtc}`;
-}
-
 function pruneOldJobs(): void {
   const cutoff = Date.now() - JOB_TTL_MS;
-  for (const [id, job] of trackedJobs.entries()) {
-    if (job.createdAt < cutoff) {
-      trackedJobs.delete(id);
-    }
-  }
+  pruneExpiredHordeJobs(cutoff);
 }
 
 export function getAiHordeDailyLimit(): number {
-  return dailyFreeLimit;
+  const stored = getRuntimeSetting('ai_horde_daily_limit');
+  if (stored !== null) {
+    const parsed = Number(stored);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 500) {
+      return Math.round(parsed);
+    }
+  }
+  return Math.max(
+    1,
+    Math.min(500, Number(process.env.AI_HORDE_DAILY_LIMIT) || DEFAULT_DAILY_FREE_LIMIT),
+  );
 }
 
 export function setAiHordeDailyLimit(nextLimit: number): number {
   const clamped = Math.max(1, Math.min(500, Math.round(nextLimit)));
-  dailyFreeLimit = clamped;
-  return dailyFreeLimit;
+  setRuntimeSetting('ai_horde_daily_limit', String(clamped));
+  return clamped;
 }
 
 export function resolveAiHordeApiKey(uid: string): { apiKey: string; usesAnonymous: boolean } {
@@ -203,24 +207,17 @@ export function resolveAiHordeApiKey(uid: string): { apiKey: string; usesAnonymo
 
 export function getAiHordeQuota(uid: string): AiHordeQuotaInfo {
   const dateUtc = todayUtcKey();
-  const used = dailyUsage.get(usageKey(uid, dateUtc)) || 0;
+  const limit = getAiHordeDailyLimit();
+  const used = getHordeDailyUsage(uid, dateUtc);
   const { usesAnonymous } = resolveAiHordeApiKey(uid);
   return {
     uid,
     dateUtc,
     used,
-    limit: dailyFreeLimit,
-    remaining: Math.max(0, dailyFreeLimit - used),
+    limit,
+    remaining: Math.max(0, limit - used),
     usingByok: !usesAnonymous,
   };
-}
-
-function incrementAnonymousUsage(uid: string): AiHordeQuotaInfo {
-  const dateUtc = todayUtcKey();
-  const key = usageKey(uid, dateUtc);
-  const next = (dailyUsage.get(key) || 0) + 1;
-  dailyUsage.set(key, next);
-  return getAiHordeQuota(uid);
 }
 
 export function mapAspectRatioToHordeSize(aspectRatio?: string): { width: number; height: number } {
@@ -653,14 +650,12 @@ export async function submitAiHordeJob(
 
   const jobId = sanitizeHordeJobId(parsed.id);
   const chosenModel = models?.[0] || 'auto';
-  trackedJobs.set(jobId, {
+  upsertHordeJob({
     id: jobId,
     uid,
     usesAnonymous,
-    apiKeyUsed: apiKey,
     counted: false,
     model: chosenModel,
-    prompt: input.prompt.trim().slice(0, 400),
     createdAt: Date.now(),
   });
 
@@ -680,11 +675,15 @@ export async function submitAiHordeJob(
 
 function getOwnedJob(uid: string, rawJobId: string): TrackedJob {
   const id = sanitizeHordeJobId(rawJobId);
-  const job = trackedJobs.get(id);
+  const job = getHordeJob(id);
   if (!job || job.uid !== uid) {
     throw new Error('Generation job not found or belongs to another user session.');
   }
-  return job;
+  const apiKeyUsed = job.usesAnonymous ? AI_HORDE_ANONYMOUS_KEY : resolveAiHordeApiKey(uid).apiKey;
+  return {
+    ...job,
+    apiKeyUsed,
+  };
 }
 
 export async function checkAiHordeJob(uid: string, rawJobId: string): Promise<AiHordeCheckResult> {
@@ -789,8 +788,8 @@ export async function getAiHordeJobStatus(uid: string, rawJobId: string): Promis
   let quota = getAiHordeQuota(uid);
   const hasUsableImage = generations.some((g) => !g.censored);
   if (job.usesAnonymous && !job.counted && data.done && !data.faulted && hasUsableImage) {
-    job.counted = true;
-    quota = incrementAnonymousUsage(uid);
+    claimHordeJobQuotaCharge(job.id, uid, todayUtcKey());
+    quota = getAiHordeQuota(uid);
   }
 
   return {
@@ -823,7 +822,7 @@ export async function cancelAiHordeJob(uid: string, rawJobId: string): Promise<{
       signal: AbortSignal.timeout(12_000),
     });
   } finally {
-    trackedJobs.delete(job.id);
+    deleteHordeJob(job.id);
   }
   return { ok: true, quota: getAiHordeQuota(uid) };
 }
@@ -864,8 +863,5 @@ export async function fetchAiHordeImageAsDataUrl(
 }
 
 export function resetAiHordeStateForTests(): void {
-  dailyUsage.clear();
-  trackedJobs.clear();
   cachedModels = null;
-  dailyFreeLimit = DEFAULT_DAILY_FREE_LIMIT;
 }

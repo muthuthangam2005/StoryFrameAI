@@ -29,6 +29,8 @@ StoryFrame AI is a full-stack storytelling and multimedia studio built with Reac
 
 ## Local Development
 
+Requires **Node.js >= 22.0.0** (for built-in `node:sqlite`) and **npm >= 10.0.0**.
+
 ```bash
 npm install
 cp .env.example .env
@@ -48,6 +50,8 @@ See `.env.example` for supported variables (never commit secrets):
 - `AI_HORDE_DAILY_LIMIT`: Daily free anonymous AI Horde image limit per authenticated user (default `20`).
 - `PIXABAY_API_KEY`: Optional server-side Pixabay API key (obtain from https://pixabay.com/api/docs/).
 - `UNSPLASH_ACCESS_KEY`: Optional server-side Unsplash Access Key (obtain from https://unsplash.com/developers).
+- `STORYFRAME_DB_PATH`: Optional SQLite database file path for durable contact inquiries, AI Horde jobs, daily quotas, and runtime settings (default `./data/storyframe.sqlite`).
+- `STORYFRAME_FIRESTORE_SYNC`: Optional boolean (`true`/`false`) to also mirror SQLite contact submissions to Firestore when toggled on in `/app/admin`.
 
 ## Scripts
 
@@ -60,5 +64,5 @@ See `.env.example` for supported variables (never commit secrets):
 ## Known Limitations
 
 - **AI Horde volunteer GPU queues**: Generation times and worker availability depend on the public AI Horde network and cannot be guaranteed.
-- **BYOK key vault storage**: Provider keys are encrypted in server memory with AES-256-GCM and reset when the server process restarts.
+- **BYOK key vault storage**: Provider keys are encrypted in server memory with AES-256-GCM and reset when the server process restarts (contact inquiries, AI Horde jobs, daily quotas, and admin runtime settings persist in SQLite WAL on disk).
 - **Prompt-guided scene consistency**: AI Horde storyboard consistency is prompt-guided (style + character descriptions), not locked identity conditioning.

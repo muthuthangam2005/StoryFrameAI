@@ -31,7 +31,7 @@
     },
     "Project": {
       "title": "Project",
-      "description": "Creative project storing story structure, storyboard metadata, comic layout, and studio settings.",
+      "description": "Creative project storing story structure, storyboard metadata, comic layout, book metadata, and studio settings.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -51,10 +51,12 @@
         "climax": { "type": "string", "maxLength": 8000 },
         "ending": { "type": "string", "maxLength": 8000 },
         "characters": { "type": "array", "description": "Up to 20 character descriptions." },
-        "scenes": { "type": "array", "description": "Up to 40 structured scenes referencing IndexedDB media IDs." },
+        "scenes": { "type": "array", "description": "Up to 50 structured scenes referencing IndexedDB media IDs." },
         "comicPages": { "type": "array", "description": "Up to 12 comic pages with panels and dialogue." },
         "videoSettings": { "type": "object" },
         "providerMeta": { "type": "object" },
+        "bookSchemaVersion": { "type": "integer" },
+        "bookMeta": { "type": "object", "description": "Structured book layout, front/back matter, cover attribution, and provider config." },
         "wordCount": { "type": "integer" },
         "sceneCount": { "type": "integer" },
         "version": { "type": "integer" },
@@ -63,9 +65,38 @@
       },
       "required": ["ownerId", "title", "type", "summary", "wordCount", "sceneCount", "version", "createdAt", "updatedAt"]
     },
+    "BookChapter": {
+      "title": "BookChapter",
+      "description": "Individual full-length chapter belonging to a book project (supports up to 40 full chapters without truncation).",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterNumber": { "type": "integer" },
+        "title": { "type": "string", "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "keyEvents": { "type": "string", "maxLength": 4000 },
+        "content": { "type": "string", "maxLength": 120000 },
+        "authorNotes": { "type": "string", "maxLength": 8000 },
+        "imagePrompt": { "type": "string", "maxLength": 2000 },
+        "mediaAssetId": { "type": "string", "maxLength": 160 },
+        "imageAttribution": { "type": "object" },
+        "imagePosition": { "type": "string", "enum": ["top", "bottom", "split", "full"] },
+        "imageCaption": { "type": "string", "maxLength": 500 },
+        "characters": { "type": "array" },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "projectId", "ownerId", "chapterNumber", "title", "summary", "keyEvents",
+        "content", "authorNotes", "imagePrompt", "imagePosition", "imageCaption",
+        "characters", "revision", "createdAt", "updatedAt"
+      ]
+    },
     "ProjectVersion": {
       "title": "ProjectVersion",
-      "description": "Immutable project version snapshot for restoring previous drafts.",
+      "description": "Immutable project version snapshot storing full metadata, storyboard scenes, comic layout, and book meta for restoration.",
       "type": "object",
       "properties": {
         "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -74,7 +105,17 @@
         "title": { "type": "string", "maxLength": 160 },
         "summary": { "type": "string", "maxLength": 1200 },
         "storyBody": { "type": "string", "maxLength": 60000 },
+        "beginning": { "type": "string", "maxLength": 8000 },
+        "mainEvents": { "type": "string", "maxLength": 16000 },
+        "climax": { "type": "string", "maxLength": 8000 },
+        "ending": { "type": "string", "maxLength": 8000 },
+        "characters": { "type": "array" },
         "scenes": { "type": "array" },
+        "comicPages": { "type": "array" },
+        "videoSettings": { "type": "object" },
+        "providerMeta": { "type": "object" },
+        "bookSchemaVersion": { "type": "integer" },
+        "bookMeta": { "type": "object" },
         "note": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -148,11 +189,19 @@
     },
     "/projects/{projectId}": {
       "schema": { "$ref": "#/entities/Project" },
-      "description": "User-owned creative projects across Story, Document, Storyboard, Comic, Image, Audio, and Video workflows."
+      "description": "User-owned creative projects across Story, Document, Storyboard, Comic, Image, Audio, Book, and Video workflows."
+    },
+    "/projects/{projectId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/BookChapter" },
+      "description": "Up to 40 untruncated book chapters nested under a book project."
     },
     "/projects/{projectId}/versions/{versionId}": {
       "schema": { "$ref": "#/entities/ProjectVersion" },
       "description": "Version snapshots nested under each project."
+    },
+    "/projects/{projectId}/versions/{versionId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/BookChapter" },
+      "description": "Immutable book chapter snapshots nested under a project version."
     },
     "/feedback/{feedbackId}": {
       "schema": { "$ref": "#/entities/FeedbackEntry" },

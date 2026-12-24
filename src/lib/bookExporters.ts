@@ -58,16 +58,296 @@ function formatAttributionText(attr?: StockImageAttribution): string {
   return `${attr.provider === 'unsplash' ? 'Photo by' : 'Image by'} ${attr.photographer} on ${attr.sourceName}`;
 }
 
-function mapPdfFont(font: BookFontFamily): 'times' | 'helvetica' | 'courier' {
-  if (font === 'sans') return 'helvetica';
-  if (font === 'mono') return 'courier';
-  return 'times';
-}
-
 function mapDocxFont(font: BookFontFamily): string {
   if (font === 'sans') return 'Calibri';
   if (font === 'mono') return 'Courier New';
   return 'Georgia';
+}
+
+const EPUB_LANGUAGE_MAP: Record<string, string> = {
+  english: 'en',
+  tamil: 'ta',
+  hindi: 'hi',
+  spanish: 'es',
+  french: 'fr',
+  german: 'de',
+  portuguese: 'pt',
+  japanese: 'ja',
+  italian: 'it',
+  korean: 'ko',
+  chinese: 'zh',
+  arabic: 'ar',
+};
+
+export function normalizeBookLanguageTag(language?: string): string {
+  const clean = (language || '').trim().toLowerCase();
+  if (!clean) return 'en';
+  if (EPUB_LANGUAGE_MAP[clean]) return EPUB_LANGUAGE_MAP[clean];
+  if (/^[a-z]{2}(-[a-z0-9]{2,8})?$/i.test(clean)) return clean;
+  return 'en';
+}
+
+const pdfFontBase64Cache = new Map<string, string>();
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(new Uint8Array(buf)).toString('base64');
+  }
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function loadBundledFontBase64(fileName: string): Promise<string | null> {
+  const cached = pdfFontBase64Cache.get(fileName);
+  if (cached) return cached;
+
+  // Browser runtime: fetch statically served TTF from /fonts/
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    try {
+      const resp = await fetch(`/fonts/${fileName}`);
+      if (resp.ok) {
+        const b64 = arrayBufferToBase64(await resp.arrayBuffer());
+        pdfFontBase64Cache.set(fileName, b64);
+        return b64;
+      }
+    } catch {
+      // Fallback check below
+    }
+  }
+
+  // Node/test runtime: read bundled local TTF from public/fonts without triggering bundler fs transforms
+  try {
+    const proc = globalThis.process as unknown as {
+      cwd?: () => string;
+      getBuiltinModule?: (name: string) => unknown;
+    };
+    const fsMod = proc?.getBuiltinModule?.('node:fs') as
+      | { readFileSync: (p: string) => Uint8Array; existsSync: (p: string) => boolean }
+      | undefined;
+    const pathMod = proc?.getBuiltinModule?.('node:path') as
+      | { join: (...parts: string[]) => string }
+      | undefined;
+    if (fsMod && pathMod && proc.cwd) {
+      const fullPath = pathMod.join(proc.cwd(), 'public', 'fonts', fileName);
+      if (fsMod.existsSync(fullPath)) {
+        const bytes = fsMod.readFileSync(fullPath);
+        const b64 = arrayBufferToBase64(
+          bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+        );
+        pdfFontBase64Cache.set(fileName, b64);
+        return b64;
+      }
+    }
+  } catch {
+    // Ignore when unavailable
+  }
+
+  return null;
+}
+
+type ScriptKind = 'latin' | 'tamil' | 'devanagari';
+
+interface LoadedPdfFontFamilies {
+  latin: string;
+  tamil: string;
+  devanagari: string;
+  hasItalicLatin: boolean;
+}
+
+function detectCharScript(ch: string): ScriptKind {
+  const code = ch.charCodeAt(0);
+  if (code >= 0x0b80 && code <= 0x0bff) return 'tamil';
+  if (code >= 0x0900 && code <= 0x097f) return 'devanagari';
+  return 'latin';
+}
+
+function splitTextIntoScriptRuns(text: string): Array<{ script: ScriptKind; text: string }> {
+  if (!text) return [];
+  const runs: Array<{ script: ScriptKind; text: string }> = [];
+  let currentScript: ScriptKind = detectCharScript(text[0]);
+  let buffer = text[0];
+
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i];
+    // Keep neutral whitespace & digits attached to active Indic run so word spacing stays continuous
+    const chScript =
+      ch === ' ' || (ch >= '0' && ch <= '9')
+        ? currentScript
+        : detectCharScript(ch);
+    if (chScript === currentScript) {
+      buffer += ch;
+    } else {
+      runs.push({ script: currentScript, text: buffer });
+      currentScript = chScript;
+      buffer = ch;
+    }
+  }
+  if (buffer) runs.push({ script: currentScript, text: buffer });
+  return runs;
+}
+
+async function registerBundledPdfFonts(
+  doc: jsPDF,
+  fontChoice: BookFontFamily,
+): Promise<LoadedPdfFontFamilies> {
+  const fallbackBuiltin =
+    fontChoice === 'sans' ? 'helvetica' : fontChoice === 'mono' ? 'courier' : 'times';
+
+  const registerFontFile = async (
+    fileName: string,
+    familyName: string,
+    style: 'normal' | 'bold' | 'italic',
+  ): Promise<boolean> => {
+    const b64 = await loadBundledFontBase64(fileName);
+    if (!b64) return false;
+    doc.addFileToVFS(fileName, b64);
+    doc.addFont(fileName, familyName, style);
+    return true;
+  };
+
+  let latin = fallbackBuiltin;
+  let hasItalicLatin = true;
+
+  if (fontChoice === 'sans') {
+    const okReg = await registerFontFile('NotoSans-Regular.ttf', 'SFNotoSans', 'normal');
+    await registerFontFile('NotoSans-Bold.ttf', 'SFNotoSans', 'bold');
+    if (okReg) {
+      latin = 'SFNotoSans';
+      hasItalicLatin = false;
+    }
+  } else if (fontChoice === 'mono') {
+    const okReg = await registerFontFile('LiberationMono-Regular.ttf', 'SFLibMono', 'normal');
+    await registerFontFile('LiberationMono-Bold.ttf', 'SFLibMono', 'bold');
+    if (okReg) {
+      latin = 'SFLibMono';
+      hasItalicLatin = false;
+    }
+  } else {
+    const okReg = await registerFontFile('NotoSerif-Regular.ttf', 'SFNotoSerif', 'normal');
+    await registerFontFile('NotoSerif-Bold.ttf', 'SFNotoSerif', 'bold');
+    const okItal = await registerFontFile('NotoSerif-Italic.ttf', 'SFNotoSerif', 'italic');
+    if (okReg) {
+      latin = 'SFNotoSerif';
+      hasItalicLatin = okItal;
+    }
+  }
+
+  let tamil = latin;
+  const tamilPrefix = fontChoice === 'sans' ? 'NotoSansTamil' : 'NotoSerifTamil';
+  const okTamil = await registerFontFile(`${tamilPrefix}-Regular.ttf`, `SF${tamilPrefix}`, 'normal');
+  await registerFontFile(`${tamilPrefix}-Bold.ttf`, `SF${tamilPrefix}`, 'bold');
+  if (okTamil) {
+    tamil = `SF${tamilPrefix}`;
+  }
+
+  let devanagari = latin;
+  const okDeva = await registerFontFile('NotoSansDevanagari-Regular.ttf', 'SFNotoDeva', 'normal');
+  await registerFontFile('NotoSansDevanagari-Bold.ttf', 'SFNotoDeva', 'bold');
+  if (okDeva) {
+    devanagari = 'SFNotoDeva';
+  }
+
+  return { latin, tamil, devanagari, hasItalicLatin };
+}
+
+function resolveRunFont(
+  families: LoadedPdfFontFamilies,
+  script: ScriptKind,
+  requestedStyle: 'normal' | 'bold' | 'italic',
+): { family: string; style: 'normal' | 'bold' | 'italic' } {
+  if (script === 'tamil') {
+    return {
+      family: families.tamil,
+      style: requestedStyle === 'bold' ? 'bold' : 'normal',
+    };
+  }
+  if (script === 'devanagari') {
+    return {
+      family: families.devanagari,
+      style: requestedStyle === 'bold' ? 'bold' : 'normal',
+    };
+  }
+  return {
+    family: families.latin,
+    style:
+      requestedStyle === 'italic' && !families.hasItalicLatin ? 'normal' : requestedStyle,
+  };
+}
+
+function measureScriptTextWidth(
+  doc: jsPDF,
+  families: LoadedPdfFontFamilies,
+  text: string,
+  style: 'normal' | 'bold' | 'italic',
+): number {
+  let width = 0;
+  for (const run of splitTextIntoScriptRuns(text)) {
+    const resolved = resolveRunFont(families, run.script, style);
+    doc.setFont(resolved.family, resolved.style);
+    width += doc.getTextWidth(run.text);
+  }
+  return width;
+}
+
+function splitScriptAwareLines(
+  doc: jsPDF,
+  families: LoadedPdfFontFamilies,
+  text: string,
+  maxWidth: number,
+  style: 'normal' | 'bold' | 'italic',
+): string[] {
+  const paragraphs = text.split('\n');
+  const out: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      out.push('');
+      continue;
+    }
+    const tokens = trimmed.split(/(\s+)/);
+    let currentLine = '';
+    for (const token of tokens) {
+      const candidate = currentLine + token;
+      if (!currentLine || measureScriptTextWidth(doc, families, candidate, style) <= maxWidth) {
+        currentLine = candidate;
+      } else {
+        if (currentLine.trimEnd()) out.push(currentLine.trimEnd());
+        currentLine = token.trimStart();
+      }
+    }
+    if (currentLine.trimEnd()) out.push(currentLine.trimEnd());
+  }
+
+  return out.length > 0 ? out : [''];
+}
+
+function drawScriptAwareLine(
+  doc: jsPDF,
+  families: LoadedPdfFontFamilies,
+  line: string,
+  x: number,
+  y: number,
+  style: 'normal' | 'bold' | 'italic',
+  align: 'left' | 'center' | 'right' = 'left',
+): void {
+  if (!line) return;
+  const totalWidth =
+    align === 'left' ? 0 : measureScriptTextWidth(doc, families, line, style);
+  let cursorX =
+    align === 'center' ? x - totalWidth / 2 : align === 'right' ? x - totalWidth : x;
+
+  for (const run of splitTextIntoScriptRuns(line)) {
+    const resolved = resolveRunFont(families, run.script, style);
+    doc.setFont(resolved.family, resolved.style);
+    doc.text(run.text, cursorX, y);
+    cursorX += doc.getTextWidth(run.text);
+  }
 }
 
 function escapeXml(raw: string): string {
@@ -201,18 +481,18 @@ export async function buildBookPdfBlob(
     format: [spec.widthPt, spec.heightPt],
   });
 
+  const fontFamilies = await registerBundledPdfFonts(doc, meta.layout.fontFamily);
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
   const margin = Math.max(36, Math.min(84, meta.layout.marginPt + (printFriendly ? 10 : 0)));
   const contentW = pageW - margin * 2;
-  const pdfFont = mapPdfFont(meta.layout.fontFamily);
   const baseFontSize = meta.layout.fontSizePt;
   const lineStep = baseFontSize * meta.layout.lineHeight;
   const paraGap = meta.layout.paragraphSpacingPt;
   const primaryColor: [number, number, number] = printFriendly ? [0, 0, 0] : [15, 23, 42];
   const mutedColor: [number, number, number] = printFriendly ? [70, 70, 70] : [100, 116, 139];
 
-  const hasContentPages: number[] = [];
+  const chapterStartPages: number[] = [];
   let pageCreated = false;
 
   const ensureNewPage = () => {
@@ -226,21 +506,26 @@ export async function buildBookPdfBlob(
     const coverSrc = meta.coverMediaAssetId ? mediaMap.get(meta.coverMediaAssetId) : undefined;
     const coverImg = coverSrc ? await normalizeImageForEmbed(coverSrc, 1200, printFriendly) : null;
 
-    doc.setFont(pdfFont, 'bold');
+    const titleFontSize = Math.min(30, Math.round(pageW / 16));
+    doc.setFontSize(titleFontSize);
     doc.setTextColor(...primaryColor);
-    doc.setFontSize(Math.min(30, Math.round(pageW / 16)));
-    const titleLines = doc.splitTextToSize(project.title || 'Untitled Book', contentW) as string[];
+    const titleLines = splitScriptAwareLines(doc, fontFamilies, project.title || 'Untitled Book', contentW, 'bold');
     let y = coverImg ? margin + 36 : pageH * 0.28;
-    doc.text(titleLines, pageW / 2, y, { align: 'center' });
-    y += titleLines.length * Math.min(36, Math.round(pageW / 14)) + 8;
+    for (const tl of titleLines) {
+      drawScriptAwareLine(doc, fontFamilies, tl, pageW / 2, y, 'bold', 'center');
+      y += Math.min(36, Math.round(pageW / 14));
+    }
+    y += 8;
 
     if (meta.subtitle) {
-      doc.setFont(pdfFont, 'italic');
       doc.setFontSize(baseFontSize + 3);
       doc.setTextColor(...mutedColor);
-      const subLines = doc.splitTextToSize(meta.subtitle, contentW - 24) as string[];
-      doc.text(subLines, pageW / 2, y, { align: 'center' });
-      y += subLines.length * (baseFontSize + 7) + 18;
+      const subLines = splitScriptAwareLines(doc, fontFamilies, meta.subtitle, contentW - 24, 'italic');
+      for (const sl of subLines) {
+        drawScriptAwareLine(doc, fontFamilies, sl, pageW / 2, y, 'italic', 'center');
+        y += baseFontSize + 7;
+      }
+      y += 12;
       doc.setTextColor(...primaryColor);
     }
 
@@ -263,25 +548,22 @@ export async function buildBookPdfBlob(
       );
       y += drawH + 16;
       if (meta.coverAttribution) {
-        doc.setFont(pdfFont, 'italic');
         doc.setFontSize(8);
         doc.setTextColor(...mutedColor);
-        doc.text(formatAttributionText(meta.coverAttribution), pageW / 2, y, { align: 'center' });
+        drawScriptAwareLine(doc, fontFamilies, formatAttributionText(meta.coverAttribution), pageW / 2, y, 'italic', 'center');
         doc.setTextColor(...primaryColor);
       }
     }
 
     if (meta.authorName) {
-      doc.setFont(pdfFont, 'normal');
       doc.setFontSize(baseFontSize + 2);
-      doc.text(`by ${meta.authorName}`, pageW / 2, pageH - margin - 26, { align: 'center' });
+      drawScriptAwareLine(doc, fontFamilies, `by ${meta.authorName}`, pageW / 2, pageH - margin - 26, 'normal', 'center');
     }
   }
 
   // 2. Copyright Page
   if (meta.layout.includeCopyrightPage) {
     ensureNewPage();
-    doc.setFont(pdfFont, 'normal');
     doc.setFontSize(9.5);
     doc.setTextColor(...mutedColor);
     const lines = [
@@ -299,9 +581,11 @@ export async function buildBookPdfBlob(
         cy += 10;
         continue;
       }
-      const wrapped = doc.splitTextToSize(raw, contentW) as string[];
-      doc.text(wrapped, margin, cy);
-      cy += wrapped.length * 14;
+      const wrapped = splitScriptAwareLines(doc, fontFamilies, raw, contentW, 'normal');
+      for (const wl of wrapped) {
+        drawScriptAwareLine(doc, fontFamilies, wl, margin, cy, 'normal', 'left');
+        cy += 14;
+      }
     }
     doc.setTextColor(...primaryColor);
   }
@@ -309,47 +593,65 @@ export async function buildBookPdfBlob(
   // 3. Dedication
   if (meta.layout.includeDedicationPage && meta.dedication.trim()) {
     ensureNewPage();
-    doc.setFont(pdfFont, 'italic');
     doc.setFontSize(baseFontSize + 1);
     doc.setTextColor(...primaryColor);
-    const dedLines = doc.splitTextToSize(meta.dedication.trim(), contentW * 0.78) as string[];
-    doc.text(dedLines, pageW / 2, pageH * 0.42, { align: 'center' });
+    const dedLines = splitScriptAwareLines(doc, fontFamilies, meta.dedication.trim(), contentW * 0.78, 'italic');
+    let dy = pageH * 0.42;
+    for (const dl of dedLines) {
+      drawScriptAwareLine(doc, fontFamilies, dl, pageW / 2, dy, 'italic', 'center');
+      dy += lineStep;
+    }
   }
 
   // 4. Preface / Introduction
   if (meta.layout.includePrefacePage && meta.preface.trim()) {
     ensureNewPage();
     let y = margin + 28;
-    doc.setFont(pdfFont, 'bold');
     doc.setFontSize(18);
     doc.setTextColor(...primaryColor);
-    doc.text('Preface', margin, y);
+    drawScriptAwareLine(doc, fontFamilies, 'Preface', margin, y, 'bold', 'left');
     y += 28;
-    doc.setFont(pdfFont, 'normal');
     doc.setFontSize(baseFontSize);
     for (const para of meta.preface.trim().split(/\n{2,}/)) {
-      const wrapped = doc.splitTextToSize(stripInlineMarkdown(para.trim()), contentW) as string[];
+      const wrapped = splitScriptAwareLines(doc, fontFamilies, stripInlineMarkdown(para.trim()), contentW, 'normal');
       for (const line of wrapped) {
         if (y > pageH - margin - 24) {
           doc.addPage();
           y = margin + 16;
         }
-        doc.text(line, margin, y);
+        drawScriptAwareLine(doc, fontFamilies, line, margin, y, 'normal', 'left');
         y += lineStep;
       }
       y += paraGap;
     }
   }
 
-  // 5. Table of Contents placeholder page (updated after chapter page numbers are recorded)
-  let tocPageNum: number | null = null;
+  // 5. Table of Contents — Reserve exact multi-page capacity before rendering chapters
+  const tocPages: number[] = [];
+  const tocRowStep = 17;
+  const tocFirstPageStartY = margin + 62;
+  const tocNextPageStartY = margin + 32;
+  const tocBottomY = pageH - margin - 24;
+  const rowsFirstPage = Math.max(1, Math.floor((tocBottomY - tocFirstPageStartY) / tocRowStep) + 1);
+  const rowsLaterPage = Math.max(1, Math.floor((tocBottomY - tocNextPageStartY) / tocRowStep) + 1);
+
   if (meta.layout.showToc && chapters.length > 0) {
     ensureNewPage();
-    tocPageNum = doc.getNumberOfPages();
-    doc.setFont(pdfFont, 'bold');
+    tocPages.push(doc.getNumberOfPages());
     doc.setFontSize(18);
     doc.setTextColor(...primaryColor);
-    doc.text('Table of Contents', margin, margin + 28);
+    drawScriptAwareLine(doc, fontFamilies, 'Table of Contents', margin, margin + 28, 'bold', 'left');
+
+    let remaining = Math.max(0, chapters.length - rowsFirstPage);
+    while (remaining > 0) {
+      doc.addPage();
+      tocPages.push(doc.getNumberOfPages());
+      doc.setFontSize(12);
+      doc.setTextColor(...mutedColor);
+      drawScriptAwareLine(doc, fontFamilies, 'Table of Contents (continued)', margin, margin + 16, 'italic', 'left');
+      doc.setTextColor(...primaryColor);
+      remaining -= rowsLaterPage;
+    }
   }
 
   // 6. Chapters
@@ -363,20 +665,21 @@ export async function buildBookPdfBlob(
       yCursor += 28;
     }
 
-    hasContentPages.push(doc.getNumberOfPages());
+    chapterStartPages.push(doc.getNumberOfPages());
 
-    doc.setFont(pdfFont, 'normal');
     doc.setFontSize(9.5);
     doc.setTextColor(...mutedColor);
-    doc.text(`CHAPTER ${ch.chapterNumber}`, margin, yCursor);
+    drawScriptAwareLine(doc, fontFamilies, `CHAPTER ${ch.chapterNumber}`, margin, yCursor, 'normal', 'left');
     yCursor += 18;
 
-    doc.setFont(pdfFont, 'bold');
     doc.setFontSize(19);
     doc.setTextColor(...primaryColor);
-    const chTitleLines = doc.splitTextToSize(ch.title || `Chapter ${ch.chapterNumber}`, contentW) as string[];
-    doc.text(chTitleLines, margin, yCursor);
-    yCursor += chTitleLines.length * 23 + 16;
+    const chTitleLines = splitScriptAwareLines(doc, fontFamilies, ch.title || `Chapter ${ch.chapterNumber}`, contentW, 'bold');
+    for (const tl of chTitleLines) {
+      drawScriptAwareLine(doc, fontFamilies, tl, margin, yCursor, 'bold', 'left');
+      yCursor += 23;
+    }
+    yCursor += 16;
 
     const rawImg = ch.mediaAssetId ? mediaMap.get(ch.mediaAssetId) : undefined;
     const imgInfo = rawImg ? await normalizeImageForEmbed(rawImg, 1000, printFriendly) : null;
@@ -407,12 +710,14 @@ export async function buildBookPdfBlob(
         .filter(Boolean)
         .join(' · ');
       if (cap) {
-        doc.setFont(pdfFont, 'italic');
         doc.setFontSize(8.5);
         doc.setTextColor(...mutedColor);
-        const capLines = doc.splitTextToSize(cap, contentW) as string[];
-        doc.text(capLines, pageW / 2, yCursor, { align: 'center' });
-        yCursor += capLines.length * 11 + 10;
+        const capLines = splitScriptAwareLines(doc, fontFamilies, cap, contentW, 'italic');
+        for (const cl of capLines) {
+          drawScriptAwareLine(doc, fontFamilies, cl, pageW / 2, yCursor, 'italic', 'center');
+          yCursor += 11;
+        }
+        yCursor += 10;
         doc.setTextColor(...primaryColor);
       } else {
         yCursor += 8;
@@ -436,19 +741,19 @@ export async function buildBookPdfBlob(
         .replace(/^##\s+/, '')
         .replace(/^>\s?/gm, '');
       const text = stripInlineMarkdown(cleanBlock);
+      const style: 'normal' | 'bold' | 'italic' = isHeading ? 'bold' : isQuote ? 'italic' : 'normal';
 
-      doc.setFont(pdfFont, isHeading ? 'bold' : isQuote ? 'italic' : 'normal');
       doc.setFontSize(isHeading ? baseFontSize + 2 : baseFontSize);
       doc.setTextColor(...primaryColor);
 
       const indent = isQuote ? 18 : 0;
-      const wrapped = doc.splitTextToSize(text, contentW - indent) as string[];
+      const wrapped = splitScriptAwareLines(doc, fontFamilies, text, contentW - indent, style);
       for (const line of wrapped) {
         if (yCursor > pageH - margin - 18) {
           doc.addPage();
           yCursor = margin + 18;
         }
-        doc.text(line, margin + indent, yCursor);
+        drawScriptAwareLine(doc, fontFamilies, line, margin + indent, yCursor, style, 'left');
         yCursor += isHeading ? lineStep + 3 : lineStep;
       }
       yCursor += paraGap;
@@ -472,21 +777,19 @@ export async function buildBookPdfBlob(
         doc.addPage();
         y = margin + 32;
       }
-      doc.setFont(pdfFont, 'bold');
       doc.setFontSize(14);
       doc.setTextColor(...primaryColor);
-      doc.text(heading, margin, y);
+      drawScriptAwareLine(doc, fontFamilies, heading, margin, y, 'bold', 'left');
       y += 22;
-      doc.setFont(pdfFont, 'normal');
       doc.setFontSize(baseFontSize);
       for (const para of body.trim().split(/\n{2,}/)) {
-        const wrapped = doc.splitTextToSize(stripInlineMarkdown(para.trim()), contentW) as string[];
+        const wrapped = splitScriptAwareLines(doc, fontFamilies, stripInlineMarkdown(para.trim()), contentW, 'normal');
         for (const line of wrapped) {
           if (y > pageH - margin - 20) {
             doc.addPage();
             y = margin + 20;
           }
-          doc.text(line, margin, y);
+          drawScriptAwareLine(doc, fontFamilies, line, margin, y, 'normal', 'left');
           y += lineStep;
         }
         y += paraGap;
@@ -498,22 +801,25 @@ export async function buildBookPdfBlob(
     renderSection('Back Cover Blurb', meta.backCoverBlurb);
   }
 
-  // Fill Table of Contents with exact resolved page numbers
-  if (tocPageNum !== null) {
-    doc.setPage(tocPageNum);
-    let ty = margin + 62;
-    doc.setFont(pdfFont, 'normal');
-    doc.setFontSize(Math.min(11, baseFontSize));
-    doc.setTextColor(...primaryColor);
-    for (let i = 0; i < chapters.length; i++) {
-      if (ty > pageH - margin - 24) break;
-      const ch = chapters[i];
-      const pg = hasContentPages[i] || '';
-      const label = `${ch.chapterNumber}. ${ch.title || `Chapter ${ch.chapterNumber}`}`;
-      const truncated = label.length > 52 ? `${label.slice(0, 50)}…` : label;
-      doc.text(truncated, margin, ty);
-      doc.text(String(pg), pageW - margin, ty, { align: 'right' });
-      ty += 17;
+  // Fill ALL allocated Table of Contents pages with exact resolved chapter page numbers
+  if (tocPages.length > 0) {
+    const tocFontSize = Math.min(11, baseFontSize);
+    let chapterIdx = 0;
+    for (let t = 0; t < tocPages.length && chapterIdx < chapters.length; t++) {
+      doc.setPage(tocPages[t]);
+      doc.setFontSize(tocFontSize);
+      doc.setTextColor(...primaryColor);
+      let ty = t === 0 ? tocFirstPageStartY : tocNextPageStartY;
+      while (chapterIdx < chapters.length && ty <= tocBottomY) {
+        const ch = chapters[chapterIdx];
+        const pg = chapterStartPages[chapterIdx] || '';
+        const label = `${ch.chapterNumber}. ${ch.title || `Chapter ${ch.chapterNumber}`}`;
+        const truncated = label.length > 52 ? `${label.slice(0, 50)}…` : label;
+        drawScriptAwareLine(doc, fontFamilies, truncated, margin, ty, 'normal', 'left');
+        drawScriptAwareLine(doc, fontFamilies, String(pg), pageW - margin, ty, 'normal', 'right');
+        ty += tocRowStep;
+        chapterIdx += 1;
+      }
     }
   }
 
@@ -525,16 +831,29 @@ export async function buildBookPdfBlob(
   for (let p = 1; p <= totalPages; p++) {
     if (p <= skipStart) continue;
     doc.setPage(p);
-    doc.setFont(pdfFont, 'normal');
     doc.setFontSize(8.5);
     doc.setTextColor(...mutedColor);
     if (meta.layout.showHeaders) {
-      doc.text(project.title.slice(0, 60), pageW / 2, Math.max(20, margin * 0.55), {
-        align: 'center',
-      });
+      drawScriptAwareLine(
+        doc,
+        fontFamilies,
+        project.title.slice(0, 60),
+        pageW / 2,
+        Math.max(20, margin * 0.55),
+        'normal',
+        'center',
+      );
     }
     if (meta.layout.showPageNumbers) {
-      doc.text(`${p}`, pageW / 2, pageH - Math.max(18, margin * 0.45), { align: 'center' });
+      drawScriptAwareLine(
+        doc,
+        fontFamilies,
+        `${p}`,
+        pageW / 2,
+        pageH - Math.max(18, margin * 0.45),
+        'normal',
+        'center',
+      );
     }
   }
 
@@ -915,7 +1234,7 @@ export async function buildBookEpubBlob(
   const zip = new JSZip();
   const bookUuid = `urn:uuid:storyframe-${project.id || Date.now()}`;
   const modifiedIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-  const lang = (project.language || 'en').slice(0, 2).toLowerCase() === 'en' ? 'en' : project.language || 'en';
+  const lang = normalizeBookLanguageTag(project.language);
   const cssFont =
     meta.layout.fontFamily === 'sans'
       ? 'system-ui, -apple-system, sans-serif'

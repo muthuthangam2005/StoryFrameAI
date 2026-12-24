@@ -21,6 +21,15 @@ interface RuntimeOverview {
   totalRequestsHandled: number;
   rateLimitHits: number;
   aiHordeDailyLimit: number;
+  firestoreSyncEnabled?: boolean;
+  durability?: {
+    engine: string;
+    contactCount: number;
+    trackedJobCount: number;
+    quotaUsersToday: number;
+    firestoreSyncEnabled: boolean;
+    lastFirestoreSyncAt: string | null;
+  };
   recentErrorLogs: Array<{ id: string; timestamp: string; route: string; message: string }>;
   contactSubmissions: Array<{ id: string; name: string; email: string; topic: string; message: string; createdAt: string }>;
 }
@@ -49,6 +58,7 @@ export function AdminPanelPage() {
   });
   const [aiHordeLimitInput, setAiHordeLimitInput] = useState(20);
   const [savingHordeLimit, setSavingHordeLimit] = useState(false);
+  const [savingFirestoreSync, setSavingFirestoreSync] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [stockProviders, setStockProviders] = useState<StockProviderPublicStatus[]>([]);
 
@@ -149,6 +159,39 @@ export function AdminPanelPage() {
     }
   };
 
+  const handleToggleFirestoreSync = async (nextEnabled: boolean) => {
+    setSavingFirestoreSync(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        firestoreSyncEnabled: boolean;
+        durability?: RuntimeOverview['durability'];
+      }>('/api/admin/config', {
+        method: 'POST',
+        body: { firestoreSyncEnabled: nextEnabled },
+      });
+      setRuntime((prev) =>
+        prev
+          ? {
+              ...prev,
+              firestoreSyncEnabled: res.firestoreSyncEnabled,
+              durability: res.durability ?? prev.durability,
+            }
+          : prev,
+      );
+      notify(
+        res.firestoreSyncEnabled
+          ? 'Enabled SQLite-to-Firestore contact sync.'
+          : 'Disabled Firestore contact sync (SQLite WAL remains active).',
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update Firestore sync setting.', 'error');
+    } finally {
+      setSavingFirestoreSync(false);
+    }
+  };
+
   return (
     <StudioLayout title="Admin Panel">
       <div className="space-y-8">
@@ -224,6 +267,38 @@ export function AdminPanelPage() {
             </button>
           </div>
         </form>
+
+        {/* Server Durable Storage (SQLite WAL + Optional Firestore Sync) */}
+        <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1.5 max-w-2xl">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Server Durable Storage (SQLite WAL + Optional Firestore Sync)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Contact inquiries, tracked AI Horde jobs, daily free-tier quotas, and runtime settings persist in WAL-mode SQLite across server restarts.
+            </p>
+            <div className="text-xs font-mono-num text-slate-600 dark:text-slate-300">
+              Engine: {runtime?.durability?.engine ?? 'sqlite-wal'} · Contacts: {(runtime?.durability?.contactCount ?? 0).toLocaleString()} · Tracked Jobs: {(runtime?.durability?.trackedJobCount ?? 0).toLocaleString()} · Active Quotas Today: {(runtime?.durability?.quotaUsersToday ?? 0).toLocaleString()}
+              {runtime?.durability?.lastFirestoreSyncAt ? ` · Last Sync: ${runtime.durability.lastFirestoreSyncAt}` : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={savingFirestoreSync}
+            onClick={() => void handleToggleFirestoreSync(!runtime?.firestoreSyncEnabled)}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              runtime?.firestoreSyncEnabled
+                ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white'
+                : 'border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2232]'
+            }`}
+          >
+            {savingFirestoreSync
+              ? 'Updating...'
+              : runtime?.firestoreSyncEnabled
+                ? 'Firestore Sync: On'
+                : 'Firestore Sync: Off'}
+          </button>
+        </div>
 
         {/* Stock Image Providers Summary Link */}
         <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

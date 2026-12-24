@@ -116,12 +116,22 @@ export function deleteVaultKey(uid: string, provider: ProviderId): void {
   vaultStore.delete(vaultKey(uid, provider));
 }
 
-export function deleteAllVaultKeysForUser(uid: string): void {
-  for (const key of vaultStore.keys()) {
+export function deleteAllVaultKeysForUser(uid: string): { wipedCount: number; remainingCount: number } {
+  let wipedCount = 0;
+  for (const key of Array.from(vaultStore.keys())) {
     if (key.startsWith(`${uid}::`)) {
-      vaultStore.delete(key);
+      if (vaultStore.delete(key)) {
+        wipedCount += 1;
+      }
     }
   }
+  let remainingCount = 0;
+  for (const key of vaultStore.keys()) {
+    if (key.startsWith(`${uid}::`)) {
+      remainingCount += 1;
+    }
+  }
+  return { wipedCount, remainingCount };
 }
 
 export function getVaultCredentials(

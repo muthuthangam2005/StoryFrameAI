@@ -9,6 +9,7 @@ import {
   Flag,
   FolderKanban,
   HardDrive,
+  History,
   KeyRound,
   LayoutGrid,
   Loader2,
@@ -20,6 +21,11 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
+import {
+  ConflictResolutionModal,
+  ProjectSyncStatusInline,
+  ProjectVersionsModal,
+} from '../../components/ProjectSyncControls';
 import { formatResetLabel } from '../../components/QuotaMeterBar';
 import { useAuth } from '../../context/AuthContext';
 import { useProjects } from '../../context/ProjectContext';
@@ -48,6 +54,9 @@ export function MyProjectsPage() {
   const {
     projects,
     loadingProjects,
+    loadingMoreProjects,
+    hasMoreProjects,
+    loadMoreProjects,
     setActiveProjectForDomain,
     createEmptyWorkspaceProject,
     duplicateProject,
@@ -64,6 +73,8 @@ export function MyProjectsPage() {
   const [renameValue, setRenameValue] = useState('');
   const [newDomain, setNewDomain] = useState<WorkspaceDomain>('video');
   const [localMedia, setLocalMedia] = useState<StoredMediaAsset[]>([]);
+  const [conflictProjectId, setConflictProjectId] = useState<string | null>(null);
+  const [versionsProject, setVersionsProject] = useState<StoryProject | null>(null);
 
   const loadLocalMedia = async () => {
     try {
@@ -102,11 +113,16 @@ export function MyProjectsPage() {
   const handleDelete = async (proj: StoryProject) => {
     const ok = await confirm({
       title: 'Delete project?',
-      message: `"${proj.title}" and its saved scenes will be permanently removed from your account.`,
+      message: `"${proj.title}" and its saved scenes, chapters, and local media will be permanently removed from your account.`,
       confirmLabel: 'Delete Project',
       destructive: true,
     });
-    if (ok) await removeProject(proj.id);
+    if (!ok) return;
+    try {
+      await removeProject(proj.id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not delete project.', 'error');
+    }
   };
 
   const handleDeleteMedia = async (asset: StoredMediaAsset) => {
@@ -224,8 +240,15 @@ export function MyProjectsPage() {
                 className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 flex flex-col justify-between gap-4"
               >
                 <div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                    {classifyProjectDomain(proj)} · {proj.wordCount} words · {proj.sceneCount} scenes · v{proj.version}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num truncate">
+                      {classifyProjectDomain(proj)} · {proj.wordCount} words · {proj.sceneCount}{' '}
+                      {classifyProjectDomain(proj) === 'book' ? 'ch' : 'scenes'} · v{proj.version}
+                    </div>
+                    <ProjectSyncStatusInline
+                      projectId={proj.id}
+                      onOpenConflict={setConflictProjectId}
+                    />
                   </div>
                   {renamingId === proj.id ? (
                     <div className="mt-2 flex gap-2">
@@ -234,8 +257,12 @@ export function MyProjectsPage() {
                         onChange={(e) => setRenameValue(e.target.value)}
                         onKeyDown={async (e) => {
                           if (e.key === 'Enter') {
-                            await renameProject(proj.id, renameValue);
-                            setRenamingId(null);
+                            try {
+                              await renameProject(proj.id, renameValue);
+                              setRenamingId(null);
+                            } catch {
+                              // Keep input open on error
+                            }
                           }
                         }}
                         className="flex-1 px-2.5 py-1 text-sm rounded border border-indigo-500 bg-slate-50 dark:bg-[#0B0F19]"
@@ -244,8 +271,12 @@ export function MyProjectsPage() {
                       <button
                         type="button"
                         onClick={async () => {
-                          await renameProject(proj.id, renameValue);
-                          setRenamingId(null);
+                          try {
+                            await renameProject(proj.id, renameValue);
+                            setRenamingId(null);
+                          } catch {
+                            // Keep input open on error
+                          }
                         }}
                         className="px-2.5 py-1 text-xs rounded bg-indigo-600 text-white"
                       >
@@ -273,7 +304,7 @@ export function MyProjectsPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => exportStoryAsPdf(proj)}
+                      onClick={() => void exportStoryAsPdf(proj)}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232]"
                     >
                       <Download className="w-3 h-3" /> PDF
@@ -298,6 +329,15 @@ export function MyProjectsPage() {
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
+                        onClick={() => setVersionsProject(proj)}
+                        aria-label="Snapshot history"
+                        title="Snapshot history"
+                        className="p-1.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setRenamingId(proj.id);
                           setRenameValue(proj.title);
@@ -309,7 +349,11 @@ export function MyProjectsPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void duplicateProject(proj)}
+                        onClick={() =>
+                          void duplicateProject(proj).catch((err) =>
+                            notify(err instanceof Error ? err.message : 'Duplication failed.', 'error'),
+                          )
+                        }
                         aria-label="Duplicate"
                         className="p-1.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
                       >
@@ -328,6 +372,20 @@ export function MyProjectsPage() {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {hasMoreProjects && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMoreProjects}
+              onClick={() => void loadMoreProjects()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] hover:bg-slate-100 dark:hover:bg-[#1C2232] disabled:opacity-50"
+            >
+              {loadingMoreProjects ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+              <span>{loadingMoreProjects ? 'Loading more...' : 'Load More Projects'}</span>
+            </button>
           </div>
         )}
 
@@ -379,6 +437,14 @@ export function MyProjectsPage() {
           )}
         </div>
       </div>
+      <ConflictResolutionModal
+        projectId={conflictProjectId}
+        onClose={() => setConflictProjectId(null)}
+      />
+      <ProjectVersionsModal
+        project={versionsProject}
+        onClose={() => setVersionsProject(null)}
+      />
     </StudioLayout>
   );
 }
@@ -1130,6 +1196,7 @@ export function AccountProfilePage() {
     updateAccountProfile,
     resendVerificationEmail,
     refreshUserSession,
+    reauthenticateWithGoogle,
     resetPassword,
     logout,
     deleteAccount,
@@ -1140,6 +1207,10 @@ export function AccountProfilePage() {
   const [displayName, setDisplayName] = useState(profile?.displayName || user?.displayName || '');
   const [photoURL, setPhotoURL] = useState(profile?.photoURL || user?.photoURL || '');
   const [saving, setSaving] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [reauthMode, setReauthMode] = useState<'none' | 'password' | 'popup'>('none');
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
     setDisplayName(profile?.displayName || user?.displayName || '');
@@ -1159,27 +1230,45 @@ export function AccountProfilePage() {
     }
   };
 
+  const executeAccountDeletion = async (password?: string) => {
+    setDeletingAccount(true);
+    setDeleteError(null);
+    try {
+      const report = await deleteAccount(password ? { password } : undefined);
+      setReauthMode('none');
+      setReauthPassword('');
+      notify(
+        `Account deleted (${report.cloudDeletedProjects} cloud project${report.cloudDeletedProjects === 1 ? '' : 's'}, ${report.vaultWipedCount} BYOK key${report.vaultWipedCount === 1 ? '' : 's'}, ${report.localDeletedDrafts + report.localDeletedMedia} local items removed).`,
+        'info',
+      );
+      navigate('/');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Account deletion failed.';
+      if (msg === 'REAUTH_PASSWORD_REQUIRED') {
+        setReauthMode('password');
+        setDeleteError('Please enter your password to confirm your recent login before deleting.');
+      } else if (msg === 'REAUTH_POPUP_REQUIRED') {
+        setReauthMode('popup');
+        setDeleteError('Please re-verify with Google sign-in before deleting your account.');
+      } else {
+        setDeleteError(msg);
+        notify(msg, 'error');
+      }
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
   const handleDeleteAccount = async () => {
     const ok = await confirm({
       title: 'Permanently delete your account?',
       message:
-        'This immediately removes your profile, all cloud projects, and any encrypted API vault keys. This action cannot be undone.',
+        'This removes your Firebase login, all cloud projects & chapters, encrypted BYOK vault keys, and browser drafts on this account. Cannot be undone.',
       confirmLabel: 'Delete My Account',
       destructive: true,
     });
     if (!ok) return;
-    try {
-      await deleteAccount();
-      notify('Your account and associated data have been deleted.', 'info');
-      navigate('/');
-    } catch (err) {
-      notify(
-        err instanceof Error
-          ? err.message
-          : 'Re-authentication required before deleting account. Sign out, sign back in, and retry.',
-        'error',
-      );
-    }
+    await executeAccountDeletion();
   };
 
   return (
@@ -1300,20 +1389,85 @@ export function AccountProfilePage() {
         </form>
 
         {/* Danger Zone */}
-        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/5 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-rose-700 dark:text-rose-300">Delete Account</h2>
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
-              Permanently erase your account, Firestore project data, and stored BYOK vault credentials.
-            </p>
+        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/5 p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-rose-700 dark:text-rose-300">Delete Account</h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                Permanently erase your login, all cloud projects & chapters, local drafts, and stored BYOK vault credentials.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={deletingAccount}
+              onClick={() => void handleDeleteAccount()}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-500 whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              {deletingAccount ? 'Deleting...' : 'Delete Account'}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleDeleteAccount()}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-500 whitespace-nowrap shrink-0"
-          >
-            Delete Account
-          </button>
+
+          {deleteError && (
+            <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <span>{deleteError}</span>
+              {reauthMode === 'none' && (
+                <button
+                  type="button"
+                  disabled={deletingAccount}
+                  onClick={() => void executeAccountDeletion(reauthPassword || undefined)}
+                  className="font-semibold underline"
+                >
+                  Retry deletion
+                </button>
+              )}
+            </div>
+          )}
+
+          {reauthMode === 'password' && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (reauthPassword) void executeAccountDeletion(reauthPassword);
+              }}
+              className="flex flex-col sm:flex-row gap-2 pt-1"
+            >
+              <input
+                type="password"
+                required
+                value={reauthPassword}
+                onChange={(e) => setReauthPassword(e.target.value)}
+                placeholder="Confirm your account password"
+                className="flex-1 px-3 py-2 text-xs rounded-lg border border-rose-500/30 bg-white dark:bg-[#0B0F19]"
+              />
+              <button
+                type="submit"
+                disabled={deletingAccount || !reauthPassword}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50 whitespace-nowrap"
+              >
+                {deletingAccount ? 'Verifying & Deleting...' : 'Confirm & Delete Account'}
+              </button>
+            </form>
+          )}
+
+          {reauthMode === 'popup' && (
+            <div className="pt-1">
+              <button
+                type="button"
+                disabled={deletingAccount}
+                onClick={async () => {
+                  try {
+                    await reauthenticateWithGoogle();
+                    await executeAccountDeletion();
+                  } catch (err) {
+                    setDeleteError(err instanceof Error ? err.message : 'Google verification cancelled.');
+                  }
+                }}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                Re-verify with Google & Delete Account
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </StudioLayout>

@@ -5,7 +5,9 @@ import {
   Copy,
   Edit3,
   Film,
+  History,
   Library,
+  Loader2,
   Music,
   PenTool,
   Plus,
@@ -13,6 +15,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
+import {
+  ConflictResolutionModal,
+  ProjectSyncStatusInline,
+  ProjectVersionsModal,
+} from '../../components/ProjectSyncControls';
 import { useAuth } from '../../context/AuthContext';
 import { useProjects } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
@@ -32,12 +39,15 @@ export function DashboardPage() {
     bookProjects,
     musicProjects,
     loadingProjects,
+    loadingMoreProjects,
+    hasMoreProjects,
+    loadMoreProjects,
     setActiveProjectForDomain,
     duplicateProject,
     renameProject,
     removeProject,
   } = useProjects();
-  const { confirm } = useToast();
+  const { confirm, notify } = useToast();
   const navigate = useNavigate();
   const { vaultStatuses } = useProviderData();
 
@@ -46,6 +56,8 @@ export function DashboardPage() {
   const [sortBy, setSortBy] = useState<'recent' | 'title' | 'words'>('recent');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [conflictProjectId, setConflictProjectId] = useState<string | null>(null);
+  const [versionsProject, setVersionsProject] = useState<StoryProject | null>(null);
 
   const filtered = projects
     .filter((p) => {
@@ -72,11 +84,16 @@ export function DashboardPage() {
   const handleDelete = async (proj: StoryProject) => {
     const ok = await confirm({
       title: 'Delete project?',
-      message: `"${proj.title}" will be permanently removed from your workspace.`,
+      message: `"${proj.title}" and its cached media will be permanently removed from your workspace.`,
       confirmLabel: 'Delete Project',
       destructive: true,
     });
-    if (ok) await removeProject(proj.id);
+    if (!ok) return;
+    try {
+      await removeProject(proj.id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not delete project.', 'error');
+    }
   };
 
   const startRename = (proj: StoryProject) => {
@@ -85,8 +102,16 @@ export function DashboardPage() {
   };
 
   const submitRename = async (projId: string) => {
-    if (renameValue.trim()) await renameProject(projId, renameValue);
-    setRenamingId(null);
+    if (!renameValue.trim()) {
+      setRenamingId(null);
+      return;
+    }
+    try {
+      await renameProject(projId, renameValue);
+      setRenamingId(null);
+    } catch {
+      // Rename error is reported cleanly by ProjectContext; keep edit open so user can retry
+    }
   };
 
   const workspaces = [
@@ -275,16 +300,23 @@ export function DashboardPage() {
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {filtered.map((proj) => {
                 const domain = classifyProjectDomain(proj);
+                const bookChaptersCount = proj.bookChapters?.length || proj.sceneCount || (proj.comicPages || []).length;
                 return (
                   <div
                     key={proj.id}
                     className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-5 flex flex-col justify-between gap-4"
                   >
                     <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num capitalize">
-                        {domain} · {domain === 'music' ? 'audio track' : `${proj.wordCount} words`}
-                        {domain === 'video' ? ` · ${proj.sceneCount} scenes` : ''}
-                        {domain === 'book' ? ` · ${(proj.comicPages || []).length} pages` : ''}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num capitalize truncate">
+                          {domain} · {domain === 'music' ? 'audio track' : `${proj.wordCount} words`}
+                          {domain === 'video' ? ` · ${proj.sceneCount} scenes` : ''}
+                          {domain === 'book' ? ` · ${bookChaptersCount} ch` : ''}
+                        </div>
+                        <ProjectSyncStatusInline
+                          projectId={proj.id}
+                          onOpenConflict={setConflictProjectId}
+                        />
                       </div>
                       {renamingId === proj.id ? (
                         <div className="mt-2 flex items-center gap-2">
@@ -309,7 +341,7 @@ export function DashboardPage() {
                         </h3>
                       )}
                       <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
-                        {proj.summary || 'No summary added yet.'}
+                        {proj.summary || 'No summary added.'}
                       </p>
                     </div>
 
@@ -324,6 +356,15 @@ export function DashboardPage() {
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={() => setVersionsProject(proj)}
+                          aria-label="Snapshot history"
+                          title="Snapshot history"
+                          className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => startRename(proj)}
                           aria-label="Rename project"
                           className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
@@ -332,7 +373,11 @@ export function DashboardPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void duplicateProject(proj)}
+                          onClick={() =>
+                            void duplicateProject(proj).catch((err) =>
+                              notify(err instanceof Error ? err.message : 'Duplication failed.', 'error'),
+                            )
+                          }
                           aria-label="Duplicate project"
                           className="p-1.5 rounded-md text-slate-500 hover:bg-slate-100 dark:hover:bg-[#1C2232]"
                         >
@@ -351,6 +396,20 @@ export function DashboardPage() {
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {hasMoreProjects && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={loadingMoreProjects}
+                onClick={() => void loadMoreProjects()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] hover:bg-slate-100 dark:hover:bg-[#1C2232] disabled:opacity-50"
+              >
+                {loadingMoreProjects ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                <span>{loadingMoreProjects ? 'Loading more...' : 'Load More Projects'}</span>
+              </button>
             </div>
           )}
         </section>
@@ -373,6 +432,14 @@ export function DashboardPage() {
           </div>
         </div>
       </div>
+      <ConflictResolutionModal
+        projectId={conflictProjectId}
+        onClose={() => setConflictProjectId(null)}
+      />
+      <ProjectVersionsModal
+        project={versionsProject}
+        onClose={() => setVersionsProject(null)}
+      />
     </StudioLayout>
   );
 }

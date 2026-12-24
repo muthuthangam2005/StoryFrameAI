@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AI_HORDE_ANONYMOUS_KEY,
   AI_HORDE_FREE_PRESET,
@@ -31,6 +31,7 @@ import {
   isSafeUserImageUrl,
 } from '../src/lib/aiHordeClient';
 import { deleteAllVaultKeysForUser, saveVaultKey, testVaultKey } from '../server/keyVault';
+import { configureSqlitePathForTests } from '../server/sqliteStore';
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -136,6 +137,7 @@ describe('AI Horde job lifecycle, free defaults, quota & error recovery', () => 
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
+    configureSqlitePathForTests(':memory:');
     resetAiHordeStateForTests();
     deleteAllVaultKeysForUser('user-a');
     deleteAllVaultKeysForUser('user-b');
@@ -146,6 +148,10 @@ describe('AI Horde job lifecycle, free defaults, quota & error recovery', () => 
     deleteAllVaultKeysForUser('user-a');
     deleteAllVaultKeysForUser('user-b');
     vi.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    configureSqlitePathForTests(null);
   });
 
   it('sends free-tier payload defaults (512x512, 20 steps, n=1, k_euler, allow_downgrade=true)', async () => {

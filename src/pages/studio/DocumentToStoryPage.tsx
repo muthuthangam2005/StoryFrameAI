@@ -10,6 +10,7 @@ import { useToast } from '../../context/ToastContext';
 import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/useProviderData';
 import { apiRequest } from '../../lib/apiClient';
 import { extractDocumentContent } from '../../lib/documentExtractor';
+import { VIDEO_MAX_SCENES } from '../../../shared/studioLimits';
 import type { QuotaSnapshot, SceneItem, SourceFidelity } from '../../types/storyframe';
 
 const STORY_STYLES = [
@@ -49,13 +50,13 @@ export function DocumentToStoryPage() {
 
   const [fidelity, setFidelity] = useState<SourceFidelity>('faithful');
   const [style, setStyle] = useState('Educational');
-  const [length, setLength] = useState<'Short' | 'Medium' | 'Long' | 'Custom'>('Medium');
-  const [customWordCount, setCustomWordCount] = useState(900);
+  const [length, setLength] = useState<'Short' | 'Medium' | 'Long' | 'Epic' | 'Custom'>('Medium');
+  const [customWordCount, setCustomWordCount] = useState(1200);
   const [audience, setAudience] = useState('Students & General Readers');
   const [language, setLanguage] = useState('English');
   const [profileSynced, setProfileSynced] = useState(false);
   const [tone, setTone] = useState('Clear & Engaging');
-  const [sceneCount, setSceneCount] = useState(5);
+  const [sceneCount, setSceneCount] = useState(8);
   const [characterCount, setCharacterCount] = useState(3);
   const [narrationStyle, setNarrationStyle] = useState('Documentary Narrator');
   const [generating, setGenerating] = useState(false);
@@ -133,17 +134,17 @@ export function DocumentToStoryPage() {
       }>('/api/ai/story', {
         method: 'POST',
         body: {
-          sourceText: extractedText,
+          sourceText: extractedText.slice(0, 75000),
           fidelity,
-          style,
+          style: style.trim() || 'Educational',
           length,
-          customWordCount: length === 'Custom' ? customWordCount : undefined,
-          audience,
-          language,
-          tone,
-          sceneCount,
-          characterCount,
-          narrationStyle,
+          customWordCount: length === 'Custom' ? Math.max(150, Math.min(8000, Math.round(customWordCount || 1200))) : undefined,
+          audience: audience.trim() || 'Students & General Readers',
+          language: language.trim() || 'English',
+          tone: tone.trim() || 'Clear & Engaging',
+          sceneCount: Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(sceneCount || 8))),
+          characterCount: Math.max(1, Math.min(20, Math.round(characterCount || 3))),
+          narrationStyle: narrationStyle.trim() || 'Documentary Narrator',
           provider,
           model: modelId,
         },
@@ -213,7 +214,7 @@ export function DocumentToStoryPage() {
                   01. Upload Source File or Paste Text
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Supports PDF, DOCX, TXT, PNG, JPEG, and WebP (max 10 MB)
+                  Supports PDF, DOCX, TXT (max 10 MB) and PNG, JPEG, WebP OCR images (max 8 MB)
                 </p>
               </div>
               <label className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-[#242B3D] hover:bg-slate-100 dark:hover:bg-[#1C2232] cursor-pointer whitespace-nowrap">
@@ -303,12 +304,13 @@ export function DocumentToStoryPage() {
                 </label>
                 <select
                   value={length}
-                  onChange={(e) => setLength(e.target.value as 'Short' | 'Medium' | 'Long' | 'Custom')}
+                  onChange={(e) => setLength(e.target.value as 'Short' | 'Medium' | 'Long' | 'Epic' | 'Custom')}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
                 >
                   <option value="Short">Short</option>
                   <option value="Medium">Medium</option>
                   <option value="Long">Long</option>
+                  <option value="Epic">Epic (Long-form 30–50 scenes)</option>
                   <option value="Custom">Custom</option>
                 </select>
               </div>
@@ -353,15 +355,20 @@ export function DocumentToStoryPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Number of Scenes ({sceneCount})
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1 tabular-nums">
+                  Scenes ({sceneCount}/{VIDEO_MAX_SCENES})
                 </label>
                 <input
                   type="number"
                   min={2}
-                  max={15}
+                  max={VIDEO_MAX_SCENES}
                   value={sceneCount}
-                  onChange={(e) => setSceneCount(Number(e.target.value))}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) {
+                      setSceneCount(Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(v))));
+                    }
+                  }}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white font-mono-num"
                 />
               </div>
@@ -373,7 +380,7 @@ export function DocumentToStoryPage() {
                 <input
                   type="number"
                   min={1}
-                  max={10}
+                  max={20}
                   value={characterCount}
                   onChange={(e) => setCharacterCount(Number(e.target.value))}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white font-mono-num"
@@ -395,12 +402,12 @@ export function DocumentToStoryPage() {
             {length === 'Custom' && (
               <div className="max-w-xs">
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Custom Target Word Count
+                  Custom Target Word Count (150–8,000)
                 </label>
                 <input
                   type="number"
-                  min={200}
-                  max={3000}
+                  min={150}
+                  max={8000}
                   value={customWordCount}
                   onChange={(e) => setCustomWordCount(Number(e.target.value))}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white font-mono-num"

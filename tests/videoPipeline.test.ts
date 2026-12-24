@@ -50,10 +50,11 @@ describe('Video timeline & scene ordering helpers', () => {
     }
   });
 
-  it('clamps scene duration to valid bounds (2–180s)', () => {
+  it('clamps scene duration to valid bounds (2–600s)', () => {
     expect(sanitizeDurationSec(0, 6)).toBe(6);
     expect(sanitizeDurationSec(0.5)).toBe(2);
-    expect(sanitizeDurationSec(240)).toBe(180);
+    expect(sanitizeDurationSec(240)).toBe(240);
+    expect(sanitizeDurationSec(999)).toBe(600);
     expect(sanitizeDurationSec('invalid', 6)).toBe(6);
     expect(sanitizeDurationSec(7.5)).toBe(7.5);
   });

@@ -26,6 +26,7 @@ import {
   type NeuralVoiceInfo,
   type TtsTonePreset,
 } from '../../lib/videoPipeline';
+import { TTS_SINGLE_MAX_CHARS, TTS_SPEAKER2_MAX_CHARS } from '../../../shared/studioLimits';
 import type { ModelCapability, QuotaSnapshot } from '../../types/storyframe';
 
 type EngineKey = 'free-neural' | string; // 'free-neural' or `${provider}::${modelId}`
@@ -227,8 +228,15 @@ export function TextToAudioStudioPage() {
     if (targetSlot !== 'full_story') {
       const sc = activeProject.scenes?.find((s) => s.id === targetSlot);
       if (sc) {
-        setTextInput((sc.narration || sc.dialogue || sc.description || '').slice(0, 7800));
-        notify(`Imported text from Scene ${sc.sceneNumber}.`, 'success');
+        const raw = sc.narration || sc.dialogue || sc.description || '';
+        const clamped = raw.slice(0, TTS_SINGLE_MAX_CHARS);
+        setTextInput(clamped);
+        notify(
+          raw.length > TTS_SINGLE_MAX_CHARS
+            ? `Imported first ${TTS_SINGLE_MAX_CHARS.toLocaleString()} chars of Scene ${sc.sceneNumber} (max clip length).`
+            : `Imported text from Scene ${sc.sceneNumber}.`,
+          raw.length > TTS_SINGLE_MAX_CHARS ? 'info' : 'success',
+        );
         return;
       }
     }
@@ -241,8 +249,14 @@ export function TextToAudioStudioPage() {
       notify('This project has no narration text yet.', 'info');
       return;
     }
-    setTextInput(text.slice(0, 7800));
-    notify('Imported full project narration script.', 'success');
+    const clamped = text.slice(0, TTS_SINGLE_MAX_CHARS);
+    setTextInput(clamped);
+    notify(
+      text.length > TTS_SINGLE_MAX_CHARS
+        ? `Imported first ${TTS_SINGLE_MAX_CHARS.toLocaleString()} chars of narration (split longer scripts across clips).`
+        : 'Imported full project narration script.',
+      text.length > TTS_SINGLE_MAX_CHARS ? 'info' : 'success',
+    );
   };
 
   const requestTtsClip = async (text: string) => {
@@ -296,9 +310,12 @@ export function TextToAudioStudioPage() {
     try {
       const { blob, mime, ext, durationSec, meta } = await requestTtsClip(textInput);
       const url = URL.createObjectURL(blob);
+      setAudioUrl((prevUrl) => {
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        return url;
+      });
       setAudioBlob(blob);
       setAudioExt(ext);
-      setAudioUrl(url);
       setAudioDuration(durationSec);
       setPlaying(false);
       setGeneratedMeta(
@@ -418,9 +435,13 @@ export function TextToAudioStudioPage() {
 
         // Preview the latest scene audio inline
         if (i === 0) {
+          const previewUrl = URL.createObjectURL(blob);
+          setAudioUrl((prevUrl) => {
+            if (prevUrl) URL.revokeObjectURL(prevUrl);
+            return previewUrl;
+          });
           setAudioBlob(blob);
           setAudioExt(ext);
-          setAudioUrl(URL.createObjectURL(blob));
           setAudioDuration(durationSec);
           setGeneratedMeta(`Scene ${sc.sceneNumber} preview / ${selectedLanguage} / ${selectedVoice}`);
         }
@@ -754,13 +775,13 @@ export function TextToAudioStudioPage() {
                 {multiSpeaker ? 'Speaker 1 (Narrator) Script' : 'Narration Script'}
               </label>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {textInput.length} / 8000 chars
+                {textInput.length.toLocaleString()} / {TTS_SINGLE_MAX_CHARS.toLocaleString()} chars
               </span>
             </div>
             <textarea
               required
               rows={5}
-              maxLength={8000}
+              maxLength={TTS_SINGLE_MAX_CHARS}
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
               placeholder="Write or paste narration in any supported language (long scripts are automatically split and merged seamlessly)..."
@@ -791,9 +812,10 @@ export function TextToAudioStudioPage() {
               </div>
               <textarea
                 rows={3}
+                maxLength={TTS_SPEAKER2_MAX_CHARS}
                 value={speaker2Text}
                 onChange={(e) => setSpeaker2Text(e.target.value)}
-                placeholder="Second speaker dialogue line..."
+                placeholder={`Second speaker dialogue line (max ${TTS_SPEAKER2_MAX_CHARS.toLocaleString()} chars)...`}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925]"
               />
             </div>

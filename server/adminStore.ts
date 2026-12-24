@@ -1,5 +1,12 @@
 import { redactApiSecrets } from './keyVault.ts';
 import { getAiHordeDailyLimit, setAiHordeDailyLimit } from './aiHorde.ts';
+import {
+  getSqliteDurabilitySummary,
+  insertContactSubmission,
+  isFirestoreSyncEnabled,
+  listContactSubmissions,
+  setFirestoreSyncEnabled,
+} from './sqliteStore.ts';
 
 export interface ServerErrorLog {
   id: string;
@@ -18,7 +25,6 @@ export interface ContactSubmission {
 }
 
 const errorLogs: ServerErrorLog[] = [];
-const contactSubmissions: ContactSubmission[] = [];
 let totalRequestsHandled = 0;
 let rateLimitHits = 0;
 
@@ -30,9 +36,15 @@ export function incrementRateLimitCounter(): void {
   rateLimitHits += 1;
 }
 
+function scrubPiiAndSecrets(raw: string): string {
+  return redactApiSecrets(raw)
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email-redacted]')
+    .slice(0, 260);
+}
+
 export function recordSafeError(route: string, err: unknown): void {
   const raw = err instanceof Error ? err.message : String(err);
-  const sanitized = redactApiSecrets(raw).slice(0, 260);
+  const sanitized = scrubPiiAndSecrets(raw);
   errorLogs.unshift({
     id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: new Date().toISOString(),
@@ -50,19 +62,23 @@ export function addContactSubmission(sub: Omit<ContactSubmission, 'id' | 'create
     id: `cnt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     createdAt: new Date().toISOString(),
   };
-  contactSubmissions.unshift(entry);
-  if (contactSubmissions.length > 100) {
-    contactSubmissions.length = 100;
-  }
+  insertContactSubmission(entry);
   return entry;
 }
 
-export function updateAdminRuntimeSettings(input: { aiHordeDailyLimit?: number }) {
+export function updateAdminRuntimeSettings(input: {
+  aiHordeDailyLimit?: number;
+  firestoreSyncEnabled?: boolean;
+}) {
   if (typeof input.aiHordeDailyLimit === 'number' && Number.isFinite(input.aiHordeDailyLimit)) {
     setAiHordeDailyLimit(input.aiHordeDailyLimit);
   }
+  if (typeof input.firestoreSyncEnabled === 'boolean') {
+    setFirestoreSyncEnabled(input.firestoreSyncEnabled);
+  }
   return {
     aiHordeDailyLimit: getAiHordeDailyLimit(),
+    firestoreSyncEnabled: isFirestoreSyncEnabled(),
   };
 }
 
@@ -73,7 +89,9 @@ export function getAdminRuntimeOverview() {
     rateLimitHits,
     geminiServerConfigured: Boolean(process.env.GEMINI_API_KEY),
     aiHordeDailyLimit: getAiHordeDailyLimit(),
+    firestoreSyncEnabled: isFirestoreSyncEnabled(),
+    durability: getSqliteDurabilitySummary(),
     recentErrorLogs: errorLogs,
-    contactSubmissions,
+    contactSubmissions: listContactSubmissions(100),
   };
 }

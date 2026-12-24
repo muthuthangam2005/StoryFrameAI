@@ -69,7 +69,7 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setMobileOpen((v) => !v)}
               aria-label="Toggle navigation menu"
-              className="md:hidden p-2 rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200"
+              className="md:hidden min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200"
             >
               {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
@@ -78,13 +78,13 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
 
         {/* Mobile Drawer */}
         {mobileOpen && (
-          <div className="md:hidden border-t border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] px-4 py-4 space-y-2">
+          <div className="md:hidden border-t border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] px-4 py-4 space-y-1">
             {navItems.map((item) => (
               <Link
                 key={item.to}
                 to={item.to}
                 onClick={() => setMobileOpen(false)}
-                className="block py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200"
+                className="min-h-[44px] flex items-center text-sm font-medium text-slate-700 dark:text-slate-200"
               >
                 {item.label}
               </Link>

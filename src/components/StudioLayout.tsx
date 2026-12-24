@@ -5,6 +5,7 @@ import {
   Film,
   FolderKanban,
   HelpCircle,
+  History,
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
@@ -24,6 +25,12 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { AdSlot } from './AdSlot';
 import { CommandFinderModal } from './CommandFinderModal';
+import {
+  ConflictResolutionModal,
+  LocalDraftUploadBanner,
+  ProjectSyncStatusInline,
+  ProjectVersionsModal,
+} from './ProjectSyncControls';
 import { WorkflowBar, VIDEO_WORKFLOW_ROUTE_SET } from './WorkflowBar';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -58,12 +65,14 @@ export function StudioLayout({
 }) {
   const { user, profile, isAdmin, adminConfig, logout, resendVerificationEmail, refreshUserSession } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const { activeVideoProject, activeBookProject, activeMusicProject, savingState, saveNow } = useProjects();
+  const { activeVideoProject, activeBookProject, activeMusicProject, saveNow } = useProjects();
   const { notify } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [finderOpen, setFinderOpen] = useState(false);
+  const [conflictProjectId, setConflictProjectId] = useState<string | null>(null);
+  const [versionsProject, setVersionsProject] = useState<StoryProject | null>(null);
 
   // Global Cmd/Ctrl + K quick finder
   useEffect(() => {
@@ -313,6 +322,8 @@ export function StudioLayout({
           </div>
         )}
 
+        <LocalDraftUploadBanner />
+
         {/* Single-Row Top Studio Bar */}
         <header className="h-14 sticky top-0 z-30 border-b border-slate-200 dark:border-[#242B3D] bg-white/95 dark:bg-[#0B0F19]/95 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -358,18 +369,25 @@ export function StudioLayout({
 
             {headerProject && (
               <>
-                <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                  {savingState === 'saving'
-                    ? 'Saving...'
-                    : savingState === 'saved'
-                      ? 'Saved'
-                      : savingState === 'error'
-                        ? 'Save issue'
-                        : `v${headerProject.version || 1}`}
-                </span>
+                <div className="hidden sm:flex items-center">
+                  <ProjectSyncStatusInline
+                    projectId={headerProject.id}
+                    onOpenConflict={setConflictProjectId}
+                  />
+                </div>
                 <button
                   type="button"
-                  onClick={() => void saveNow('Manual snapshot', headerProject.id)}
+                  onClick={() => setVersionsProject(headerProject)}
+                  title="Snapshot History & Restore"
+                  aria-label="Snapshot History & Restore"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2232] whitespace-nowrap"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline font-mono-num">v{headerProject.version || 1}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void saveNow('Manual snapshot', headerProject.id).catch(() => {})}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1C2232] whitespace-nowrap"
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -419,6 +437,14 @@ export function StudioLayout({
       </div>
 
       <CommandFinderModal open={finderOpen} onClose={() => setFinderOpen(false)} />
+      <ConflictResolutionModal
+        projectId={conflictProjectId}
+        onClose={() => setConflictProjectId(null)}
+      />
+      <ProjectVersionsModal
+        project={versionsProject}
+        onClose={() => setVersionsProject(null)}
+      />
     </div>
   );
 }

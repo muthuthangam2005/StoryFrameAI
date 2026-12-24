@@ -33,6 +33,18 @@ export default defineConfig(() => {
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-firebase', test: /node_modules[\\/](firebase|@firebase)/ },
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|react-router|scheduler)/ },
+            ],
+          },
+        },
+      },
+    },
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
       exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],

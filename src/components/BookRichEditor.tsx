@@ -22,12 +22,20 @@ import { countBookWords } from '../lib/bookModel';
 
 export type BookAssistAction = 'continue' | 'rewrite' | 'expand' | 'summarize' | 'grammar';
 
+export interface BookSelectionPayload {
+  action: BookAssistAction;
+  selectedText: string;
+  selectionStart: number;
+  selectionEnd: number;
+  isWholeChapter: boolean;
+}
+
 interface BookRichEditorProps {
   value: string;
   onChange: (next: string) => void;
   placeholder?: string;
   disabled?: boolean;
-  onAssist?: (action: BookAssistAction, selectedText: string) => void;
+  onAssist?: (payload: BookSelectionPayload) => void;
   assisting?: boolean;
   onFindReplaceAllInBook?: (find: string, replaceWith: string, caseSensitive: boolean) => number;
   countInBook?: (needle: string, caseSensitive: boolean) => number;
@@ -73,6 +81,8 @@ export function BookRichEditor({
   fontFamily = 'serif',
 }: BookRichEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const selectionRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [selectionLen, setSelectionLen] = useState(0);
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [redoStack, setRedoStack] = useState<string[]>([]);
   const [previewMode, setPreviewMode] = useState(false);
@@ -168,11 +178,46 @@ export function BookRichEditor({
     pushHistoryAndChange(next);
   };
 
-  const getSelectedOrFallback = (): string => {
+  const syncSelectionState = () => {
     const el = textareaRef.current;
-    if (!el) return value;
-    const selected = value.slice(el.selectionStart, el.selectionEnd).trim();
-    return selected || value;
+    if (!el) return;
+    const start = Math.max(0, Math.min(value.length, el.selectionStart ?? 0));
+    const end = Math.max(start, Math.min(value.length, el.selectionEnd ?? start));
+    selectionRangeRef.current = { start, end };
+    setSelectionLen(end > start && value.slice(start, end).trim() ? end - start : 0);
+  };
+
+  const buildSelectionPayload = (action: BookAssistAction): BookSelectionPayload => {
+    const el = textareaRef.current;
+    const liveStart = el ? Math.max(0, Math.min(value.length, el.selectionStart ?? 0)) : selectionRangeRef.current.start;
+    const liveEnd = el ? Math.max(liveStart, Math.min(value.length, el.selectionEnd ?? liveStart)) : selectionRangeRef.current.end;
+    const range =
+      liveEnd > liveStart
+        ? { start: liveStart, end: liveEnd }
+        : selectionRangeRef.current.end > selectionRangeRef.current.start
+          ? {
+              start: Math.max(0, Math.min(value.length, selectionRangeRef.current.start)),
+              end: Math.max(0, Math.min(value.length, selectionRangeRef.current.end)),
+            }
+          : { start: 0, end: value.length };
+
+    const slice = value.slice(range.start, range.end);
+    if (range.end > range.start && slice.trim().length > 0) {
+      return {
+        action,
+        selectedText: slice,
+        selectionStart: range.start,
+        selectionEnd: range.end,
+        isWholeChapter: range.start === 0 && range.end === value.length,
+      };
+    }
+    return {
+      action,
+      selectedText: value,
+      selectionStart: 0,
+      selectionEnd: value.length,
+      isWholeChapter: true,
+    };
   };
 
   const handleReplaceInChapter = () => {
@@ -460,7 +505,14 @@ export function BookRichEditor({
           ref={textareaRef}
           value={value}
           disabled={disabled}
-          onChange={(e) => pushHistoryAndChange(e.target.value)}
+          onChange={(e) => {
+            pushHistoryAndChange(e.target.value);
+            selectionRangeRef.current = { start: 0, end: 0 };
+            setSelectionLen(0);
+          }}
+          onSelect={syncSelectionState}
+          onKeyUp={syncSelectionState}
+          onMouseUp={syncSelectionState}
           placeholder={placeholder}
           rows={16}
           className={`w-full min-h-[360px] resize-y px-5 py-4 text-[15px] leading-relaxed bg-white dark:bg-[#141925] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none disabled:opacity-60 ${fontClass} ${alignClass}`}
@@ -485,12 +537,15 @@ export function BookRichEditor({
                 key={act.id}
                 type="button"
                 disabled={assisting || !value.trim()}
-                onClick={() => onAssist(act.id, getSelectedOrFallback())}
+                onClick={() => onAssist(buildSelectionPayload(act.id))}
                 className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-40"
               >
                 {act.label}
               </button>
             ))}
+            <span className="ml-1 text-[10px] text-slate-500 dark:text-slate-400">
+              {selectionLen > 0 ? `(${selectionLen.toLocaleString()} chars selected)` : '(whole chapter)'}
+            </span>
           </div>
         ) : (
           <span className="text-slate-400">Markdown headings, bold, italic &amp; quotes supported</span>

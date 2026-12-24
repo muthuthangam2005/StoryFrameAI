@@ -9,6 +9,7 @@ import { useProjects } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { makeModelKey, parseModelKey, useProviderData } from '../../hooks/useProviderData';
 import { apiRequest } from '../../lib/apiClient';
+import { STORY_BATCH_SIZE, VIDEO_MAX_SCENES } from '../../../shared/studioLimits';
 import type { QuotaSnapshot, SceneItem } from '../../types/storyframe';
 
 const GENRES = [
@@ -48,13 +49,13 @@ export function CreateStoryPage() {
   const [audience, setAudience] = useState('General');
   const [profileSynced, setProfileSynced] = useState(false);
   const [tone, setTone] = useState('Vivid & Engaging');
-  const [length, setLength] = useState<'Short' | 'Medium' | 'Long' | 'Custom'>('Medium');
-  const [customWordCount, setCustomWordCount] = useState(800);
+  const [length, setLength] = useState<'Short' | 'Medium' | 'Long' | 'Epic' | 'Custom'>('Medium');
+  const [customWordCount, setCustomWordCount] = useState(1200);
   const [mainCharacter, setMainCharacter] = useState('');
   const [setting, setSetting] = useState('');
   const [desiredEnding, setDesiredEnding] = useState('');
   const [additionalInstructions, setAdditionalInstructions] = useState('');
-  const [sceneCount, setSceneCount] = useState(5);
+  const [sceneCount, setSceneCount] = useState(6);
   const [generating, setGenerating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -105,20 +106,20 @@ export function CreateStoryPage() {
       }>('/api/ai/story', {
         method: 'POST',
         body: {
-          idea,
-          style: genre,
+          idea: idea.trim(),
+          style: genre.trim() || 'Adventure',
           length,
-          customWordCount: length === 'Custom' ? customWordCount : undefined,
-          audience,
-          language,
-          tone,
-          sceneCount,
-          characterCount: 4,
+          customWordCount: length === 'Custom' ? Math.max(150, Math.min(8000, Math.round(customWordCount || 1200))) : undefined,
+          audience: audience.trim() || 'General',
+          language: language.trim() || 'English',
+          tone: tone.trim() || 'Vivid & Engaging',
+          sceneCount: Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(sceneCount || 6))),
+          characterCount: sceneCount >= 25 ? 8 : 5,
           narrationStyle: 'Storyteller',
-          mainCharacter,
-          setting,
-          desiredEnding,
-          additionalInstructions,
+          mainCharacter: mainCharacter.trim() || undefined,
+          setting: setting.trim() || undefined,
+          desiredEnding: desiredEnding.trim() || undefined,
+          additionalInstructions: additionalInstructions.trim() || undefined,
           provider,
           model: modelId,
         },
@@ -250,12 +251,13 @@ export function CreateStoryPage() {
               </label>
               <select
                 value={length}
-                onChange={(e) => setLength(e.target.value as 'Short' | 'Medium' | 'Long' | 'Custom')}
+                onChange={(e) => setLength(e.target.value as 'Short' | 'Medium' | 'Long' | 'Epic' | 'Custom')}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white"
               >
-                <option value="Short">Short (~450 words)</option>
-                <option value="Medium">Medium (~900 words)</option>
-                <option value="Long">Long (~1,600 words)</option>
+                <option value="Short">Short (~450+ words)</option>
+                <option value="Medium">Medium (~900+ words)</option>
+                <option value="Long">Long (~1,600+ words)</option>
+                <option value="Epic">Epic (3,000–5,500+ words)</option>
                 <option value="Custom">Custom word count</option>
               </select>
             </div>
@@ -282,30 +284,70 @@ export function CreateStoryPage() {
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Number of Scenes ({sceneCount})
-              </label>
+            <div className="sm:col-span-2 lg:col-span-3 space-y-2 pt-1 border-t border-slate-100 dark:border-[#242B3D]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+                  Number of Scenes / Frames: <strong className="text-slate-900 dark:text-white">{sceneCount}/{VIDEO_MAX_SCENES}</strong>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[6, 12, 24, 36, 50].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setSceneCount(preset)}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border tabular-nums transition-colors ${
+                        sceneCount === preset
+                          ? 'border-indigo-500 bg-indigo-600 text-white'
+                          : 'border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300 hover:border-indigo-500/50'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={2}
+                    max={VIDEO_MAX_SCENES}
+                    value={sceneCount}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        setSceneCount(Math.max(2, Math.min(VIDEO_MAX_SCENES, Math.round(v))));
+                      }
+                    }}
+                    aria-label="Exact scene count"
+                    className="w-16 px-2 py-0.5 text-xs rounded border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white font-mono-num"
+                  />
+                </div>
+              </div>
               <input
                 type="range"
                 min={2}
-                max={12}
+                max={VIDEO_MAX_SCENES}
                 value={sceneCount}
                 onChange={(e) => setSceneCount(Number(e.target.value))}
-                className="w-full accent-indigo-600 mt-2"
+                className="w-full accent-indigo-600"
               />
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                <span>
+                  {sceneCount > STORY_BATCH_SIZE
+                    ? `Multi-batch continuity (${Math.ceil(sceneCount / STORY_BATCH_SIZE)} AI batches) preserves characters & transitions.`
+                    : 'Single-pass story generation · You can add up to 50 frames anytime later.'}
+                </span>
+                <span>Est. ~{Math.round(sceneCount * 8 / 60 * 10) / 10} min at 8s/frame</span>
+              </div>
             </div>
           </div>
 
           {length === 'Custom' && (
             <div className="max-w-xs">
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Custom Word Count
+                Custom Word Count (150–8,000)
               </label>
               <input
                 type="number"
-                min={200}
-                max={3000}
+                min={150}
+                max={8000}
                 value={customWordCount}
                 onChange={(e) => setCustomWordCount(Number(e.target.value))}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-white font-mono-num"

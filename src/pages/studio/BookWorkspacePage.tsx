@@ -12,6 +12,7 @@ import {
   Crop,
   Download,
   FileText,
+  History,
   Image as ImageIcon,
   Layout,
   ListTree,
@@ -33,7 +34,17 @@ import {
 } from 'lucide-react';
 import { StudioLayout } from '../../components/StudioLayout';
 import { ModelSelectWithQuota } from '../../components/ModelSelectWithQuota';
-import { BookRichEditor, type BookAssistAction } from '../../components/BookRichEditor';
+import {
+  BookRichEditor,
+  type BookAssistAction,
+  type BookSelectionPayload,
+} from '../../components/BookRichEditor';
+import {
+  ConflictResolutionModal,
+  LocalDraftUploadBanner,
+  ProjectSyncStatusInline,
+  ProjectVersionsModal,
+} from '../../components/ProjectSyncControls';
 import {
   ImageCropAdjustModal,
   type CroppedImageResult,
@@ -57,16 +68,10 @@ import {
   type AiHordeSuggestedConfig,
 } from '../../lib/aiHordeClient';
 import {
-  exportBookDocx,
-  exportBookEpub,
-  exportBookPdf,
-} from '../../lib/bookExporters';
-import {
   BOOK_MAX_CHAPTERS,
   BOOK_PAGE_SIZES,
   BOOK_STARTER_TEMPLATES,
   CHAPTER_TARGET_WORDS,
-  chaptersToScenes,
   compileFullStoryBody,
   computeBookStats,
   countBookWords,
@@ -78,7 +83,6 @@ import {
   readBookChapters,
   renumberChapters,
   replaceAllInBook,
-  serializeBookMeta,
   type BookChapter,
   type BookChapterLength,
   type BookDocumentMeta,
@@ -87,10 +91,10 @@ import {
   type BookPageSize,
   type BookStarterTemplate,
 } from '../../lib/bookModel';
-import { extractDocumentContent } from '../../lib/documentExtractor';
 import { listMediaForProject, saveMediaAsset } from '../../lib/mediaDb';
 import { extractVisualSearchQuery } from '../../lib/stockImageClient';
 import { BOOK_WORKSPACE_TAG } from '../../lib/workspaceDomains';
+import { BOOK_IMPORT_MAX_CHARS } from '../../../shared/studioLimits';
 import type { CharacterItem, ProviderId, QuotaSnapshot, StoryProject } from '../../types/storyframe';
 
 type BookStudioTab = 'setup' | 'outline' | 'write' | 'export';
@@ -149,7 +153,10 @@ export function BookWorkspacePage() {
     duplicateProject,
     renameProject,
     removeProject,
-    savingState,
+    getSyncInfo,
+    retryProjectSync,
+    restoreProjectVersion,
+    resolveProjectConflict,
   } = useProjects();
   const { notify, confirm } = useToast();
   const {
@@ -165,11 +172,15 @@ export function BookWorkspacePage() {
 
   const project = activeBookProject;
   const chapters = useMemo(() => readBookChapters(project), [project]);
+  const chaptersRef = useRef<BookChapter[]>(chapters);
+  chaptersRef.current = chapters;
+  const chapterRevisionsRef = useRef<Record<string, number>>({});
   const meta = useMemo(() => parseBookMeta(project), [project]);
   const stats = useMemo(
     () => computeBookStats(chapters, meta.layout.pageSize),
     [chapters, meta.layout.pageSize],
   );
+  const projectSyncInfo = project ? getSyncInfo(project.id) : null;
 
   // Responsive 3-pane layout state
   const [leftOpen, setLeftOpen] = useState(true);
@@ -177,6 +188,8 @@ export function BookWorkspacePage() {
   const [tab, setTab] = useState<BookStudioTab>('setup');
   const [selectedChapterIdx, setSelectedChapterIdx] = useState(0);
   const [previewPageIdx, setPreviewPageIdx] = useState(0);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [conflictOpen, setConflictOpen] = useState(false);
 
   // Local media map for active book project
   const [mediaMap, setMediaMap] = useState<Map<string, string>>(new Map());
@@ -216,12 +229,21 @@ export function BookWorkspacePage() {
   const abortTextRef = useRef<AbortController | null>(null);
   const batchCancelRef = useRef(false);
 
-  // AI Writing Assistant suggestion preview (never overwrites user text silently)
+  // AI Writing Assistant suggestion preview (bound to exact project, chapter, revision & range)
   const [assisting, setAssisting] = useState(false);
+  const [assistProgress, setAssistProgress] = useState<string | null>(null);
   const [assistResult, setAssistResult] = useState<{
+    projectId: string;
+    chapterId: string;
+    chapterTitle: string;
+    chapterRevision: number;
     action: BookAssistAction;
     text: string;
     originalSelection: string;
+    selectionStart: number;
+    selectionEnd: number;
+    isWholeChapter: boolean;
+    chunkCount: number;
   } | null>(null);
 
   // Illustration generation / stock search / upload state
@@ -324,6 +346,11 @@ export function BookWorkspacePage() {
     };
   }, [project?.id]);
 
+  // Clear pending AI suggestion when switching books
+  useEffect(() => {
+    setAssistResult(null);
+  }, [project?.id]);
+
   // Clamp active chapter & preview index
   useEffect(() => {
     if (selectedChapterIdx >= chapters.length && chapters.length > 0) {
@@ -334,7 +361,7 @@ export function BookWorkspacePage() {
     }
   }, [chapters.length, previewPageIdx, selectedChapterIdx]);
 
-  // Project mutators (strictly keeping Firestore-compatible fields!)
+  // Project mutators using Book V2 storage (untruncated subcollection chapters + structured bookMeta)
   const persistBookUpdate = (
     updater: (prev: { project: StoryProject; chapters: BookChapter[]; meta: BookDocumentMeta }) => {
       title?: string;
@@ -360,6 +387,15 @@ export function BookWorkspacePage() {
         const patch = updater({ project: prev, chapters: currChapters, meta: currMeta });
         const nextChapters = patch.chapters ? renumberChapters(patch.chapters) : currChapters;
         const nextMeta = patch.meta || currMeta;
+        if (patch.chapters) {
+          const prevById = new Map(currChapters.map((c) => [c.id, c]));
+          for (const nc of nextChapters) {
+            const old = prevById.get(nc.id);
+            if (!old || old.content !== nc.content || old.title !== nc.title) {
+              chapterRevisionsRef.current[nc.id] = (chapterRevisionsRef.current[nc.id] || 0) + 1;
+            }
+          }
+        }
         return {
           ...prev,
           ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -372,9 +408,12 @@ export function BookWorkspacePage() {
           ...(patch.characters !== undefined ? { characters: patch.characters } : {}),
           ...(patch.providerMeta !== undefined ? { providerMeta: patch.providerMeta } : {}),
           narrationStyle: BOOK_WORKSPACE_TAG,
-          scenes: chaptersToScenes(nextChapters),
+          bookSchemaVersion: 2,
+          bookMeta: nextMeta,
+          bookChapters: nextChapters,
+          scenes: [],
           storyBody: compileFullStoryBody(nextChapters),
-          ending: serializeBookMeta(nextMeta),
+          ending: '',
         };
       },
       immediate,
@@ -476,16 +515,19 @@ export function BookWorkspacePage() {
       title: opts.title.trim() || 'Untitled Book',
       type: 'comic',
       summary: opts.summary.trim().slice(0, 1200),
-      sourceText: opts.sourceText?.slice(0, 38000),
+      sourceText: opts.sourceText?.slice(0, BOOK_IMPORT_MAX_CHARS),
       style: opts.style || draftStyle,
       tone: opts.tone || draftTone,
       audience: opts.audience || draftAudience,
       language: opts.language || draftLanguage,
       narrationStyle: BOOK_WORKSPACE_TAG,
+      bookSchemaVersion: 2,
+      bookMeta: newMeta,
+      bookChapters: safeChapters,
       storyBody: compileFullStoryBody(safeChapters),
-      ending: serializeBookMeta(newMeta),
+      ending: '',
       characters: opts.characters || [],
-      scenes: chaptersToScenes(safeChapters),
+      scenes: [],
       comicPages: [],
       providerMeta: {
         provider,
@@ -535,9 +577,15 @@ export function BookWorkspacePage() {
   const handleImportDocument = async (file: File) => {
     setExtractingDoc(true);
     try {
+      const { extractDocumentContent } = await import('../../lib/documentExtractor');
       const extracted = await extractDocumentContent(file);
       const cleanTitle = file.name.replace(/\.[^.]+$/, '').slice(0, 120) || 'Imported Book';
-      const paragraphs = extracted.text
+      const totalExtractedChars = extracted.text.length;
+      const boundedText =
+        totalExtractedChars > BOOK_IMPORT_MAX_CHARS
+          ? extracted.text.slice(0, BOOK_IMPORT_MAX_CHARS)
+          : extracted.text;
+      const paragraphs = boundedText
         .split(/\n{2,}/)
         .map((p) => p.trim())
         .filter(Boolean);
@@ -545,25 +593,35 @@ export function BookWorkspacePage() {
       const chunkSize = Math.max(1, Math.ceil(paragraphs.length / targetCount));
       const importedChapters: BookChapter[] = [];
       for (let i = 0; i < paragraphs.length && importedChapters.length < BOOK_MAX_CHAPTERS; i += chunkSize) {
-        const chunk = paragraphs.slice(i, i + chunkSize).join('\n\n').slice(0, 22000);
+        const isLastSlot = importedChapters.length === BOOK_MAX_CHAPTERS - 1;
+        const slice = isLastSlot ? paragraphs.slice(i) : paragraphs.slice(i, i + chunkSize);
+        const chunk = slice.join('\n\n');
         importedChapters.push(
           createBlankChapter(importedChapters.length + 1, {
             title: `Chapter ${importedChapters.length + 1}`,
-            summary: chunk.slice(0, 220),
+            summary: chunk.slice(0, 400),
             content: chunk,
-            imagePrompt: chunk.slice(0, 160),
+            imagePrompt: chunk.slice(0, 240),
           }),
         );
+        if (isLastSlot) break;
       }
 
       await createBookFromValues({
         title: cleanTitle,
-        summary: extracted.text.slice(0, 280),
-        sourceText: extracted.text,
+        summary: boundedText.slice(0, 400),
+        sourceText: boundedText,
         chapters: importedChapters.length ? importedChapters : [createBlankChapter(1)],
       });
       setTab('write');
-      notify(`Imported ${importedChapters.length} chapters from ${file.name}.`, 'success');
+      if (totalExtractedChars > BOOK_IMPORT_MAX_CHARS) {
+        notify(
+          `Imported first ${BOOK_IMPORT_MAX_CHARS.toLocaleString()} of ${totalExtractedChars.toLocaleString()} characters into ${importedChapters.length} chapters.`,
+          'info',
+        );
+      } else {
+        notify(`Imported ${importedChapters.length} chapters (${boundedText.length.toLocaleString()} chars) from ${file.name}.`, 'success');
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Document import failed.', 'error');
     } finally {
@@ -704,14 +762,15 @@ export function BookWorkspacePage() {
 
   const generateSingleChapter = async (
     targetIdx: number,
-    options: { skipConfirm?: boolean; signal?: AbortSignal } = {},
-  ): Promise<boolean> => {
-    if (!project) return false;
-    const ch = chapters[targetIdx];
-    if (!ch) return false;
+    options: { skipConfirm?: boolean; signal?: AbortSignal; snapshotChapters?: BookChapter[] } = {},
+  ): Promise<BookChapter | null> => {
+    if (!project) return null;
+    const sourceChapters = options.snapshotChapters || chaptersRef.current;
+    const ch = sourceChapters[targetIdx];
+    if (!ch) return null;
 
     const validated = validateSelectedModel();
-    if (!validated) return false;
+    if (!validated) return null;
 
     if (!options.skipConfirm && countBookWords(ch.content || '') >= 30) {
       const ok = await confirm({
@@ -720,20 +779,20 @@ export function BookWorkspacePage() {
         confirmLabel: 'Replace & Generate',
         destructive: true,
       });
-      if (!ok) return false;
+      if (!ok) return null;
     }
 
     setGeneratingChapterId(ch.id);
     setModelErrorBanner(null);
 
     try {
-      const previousSummaries = chapters
+      const previousSummaries = sourceChapters
         .slice(0, targetIdx)
         .filter((prev) => prev.summary.trim() || prev.content.trim())
         .map((prev) => ({
           chapterNumber: prev.chapterNumber,
           title: prev.title,
-          summary: (prev.summary || prev.content.slice(0, 260)).slice(0, 750),
+          summary: (prev.summary || prev.content.slice(0, 450)).slice(0, 1100),
         }));
 
       const res = await apiRequest<{
@@ -757,8 +816,8 @@ export function BookWorkspacePage() {
           tone: project.tone || draftTone,
           perspective: meta.perspective || draftPerspective,
           setting: meta.setting || undefined,
-          characters: (project.characters || []).slice(0, 12),
-          totalChapters: chapters.length,
+          characters: (project.characters || []).slice(0, 16),
+          totalChapters: sourceChapters.length,
           chapterNumber: ch.chapterNumber,
           chapterTitle: ch.title,
           chapterSummary: ch.summary,
@@ -771,20 +830,18 @@ export function BookWorkspacePage() {
         },
       });
 
+      const updatedChapter: BookChapter = {
+        ...ch,
+        title: res.chapterTitle || ch.title,
+        content: res.content,
+        summary: res.summary || ch.summary,
+        imagePrompt: ch.imagePrompt || res.imagePrompt || '',
+      };
+
       updateQuotaSnapshot(res.quota);
       persistBookUpdate(
         ({ chapters: curr, meta: currMeta }) => ({
-          chapters: curr.map((item) =>
-            item.id === ch.id
-              ? {
-                  ...item,
-                  title: res.chapterTitle || item.title,
-                  content: res.content,
-                  summary: res.summary || item.summary,
-                  imagePrompt: item.imagePrompt || res.imagePrompt || '',
-                }
-              : item,
-          ),
+          chapters: curr.map((item) => (item.id === ch.id ? updatedChapter : item)),
           meta: {
             ...currMeta,
             selectedProvider: res.providerMeta.provider,
@@ -794,7 +851,7 @@ export function BookWorkspacePage() {
         }),
         true,
       );
-      return true;
+      return updatedChapter;
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') {
         notify('Chapter generation cancelled.', 'info');
@@ -803,7 +860,7 @@ export function BookWorkspacePage() {
         setModelErrorBanner(msg);
         notify(msg, 'error');
       }
-      return false;
+      return null;
     } finally {
       setGeneratingChapterId(null);
     }
@@ -811,12 +868,13 @@ export function BookWorkspacePage() {
 
   const handleBatchGenerateRemaining = async () => {
     if (!project) return;
-    const remaining = chapters
+    const workingChapters = [...chaptersRef.current];
+    const remaining = workingChapters
       .map((ch, idx) => ({ ch, idx }))
       .filter(({ ch }) => countBookWords(ch.content || '') < 30);
 
     if (remaining.length === 0) {
-      notify('All chapters already have content.', 'info');
+      notify('All chapters already have content. Select any chapter and click Regenerate to rewrite it.', 'info');
       return;
     }
 
@@ -837,11 +895,16 @@ export function BookWorkspacePage() {
         total: remaining.length,
         label: item.ch.title,
       });
-      const ok = await generateSingleChapter(item.idx, { skipConfirm: true, signal: ctrl.signal });
-      if (!ok) {
-        // Per user preference: stop cleanly with clear error and let user switch model
+      const updated = await generateSingleChapter(item.idx, {
+        skipConfirm: true,
+        signal: ctrl.signal,
+        snapshotChapters: workingChapters,
+      });
+      if (!updated) {
+        // Stop cleanly with clear error and let user switch model
         break;
       }
+      workingChapters[item.idx] = updated;
       completed += 1;
     }
 
@@ -856,54 +919,197 @@ export function BookWorkspacePage() {
     }
   };
 
-  const handleRunAssist = async (action: BookAssistAction, selectedText: string) => {
+  const splitSelectionIntoChunks = (rawText: string, maxChunkChars = 9000): string[] => {
+    if (rawText.length <= maxChunkChars) return [rawText];
+    const paras = rawText.split(/\n{2,}/);
+    const chunks: string[] = [];
+    let current = '';
+    for (const para of paras) {
+      if (para.length > maxChunkChars) {
+        if (current.trim()) {
+          chunks.push(current.trim());
+          current = '';
+        }
+        for (let i = 0; i < para.length; i += maxChunkChars) {
+          chunks.push(para.slice(i, i + maxChunkChars));
+        }
+        continue;
+      }
+      const next = current ? `${current}\n\n${para}` : para;
+      if (next.length > maxChunkChars) {
+        chunks.push(current.trim());
+        current = para;
+      } else {
+        current = next;
+      }
+    }
+    if (current.trim()) chunks.push(current.trim());
+    return chunks.length ? chunks : [rawText];
+  };
+
+  const handleRunAssist = async (payloadOrAction: BookSelectionPayload | BookAssistAction) => {
     if (!activeChapter || !project) return;
     const validated = validateSelectedModel();
     if (!validated) return;
-    const input = selectedText.trim() || activeChapter.content.trim();
-    if (!input) {
+
+    const payload: BookSelectionPayload =
+      typeof payloadOrAction === 'string'
+        ? {
+            action: payloadOrAction,
+            selectedText: activeChapter.content,
+            selectionStart: 0,
+            selectionEnd: activeChapter.content.length,
+            isWholeChapter: true,
+          }
+        : payloadOrAction;
+
+    const input = payload.selectedText;
+    if (!input.trim()) {
       notify('Write or select some chapter text first.', 'info');
       return;
     }
 
+    const boundProjectId = project.id;
+    const boundChapterId = activeChapter.id;
+    const boundChapterTitle = activeChapter.title;
+    const boundRevision = chapterRevisionsRef.current[boundChapterId] || 0;
+
     setAssisting(true);
+    setAssistProgress(null);
     setRightOpen(true);
     setModelErrorBanner(null);
 
     try {
-      const res = await apiRequest<{
-        text: string;
-        providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
-        quota?: QuotaSnapshot;
-      }>('/api/ai/book/assist', {
-        method: 'POST',
-        body: {
-          action,
-          text: input.slice(0, 12000),
-          context: `Book: ${project.title}. Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}. ${activeChapter.summary}`.slice(
-            0,
-            2000,
-          ),
-          language: project.language || draftLanguage,
-          tone: project.tone || draftTone,
-          style: project.style || draftStyle,
-          provider: validated.provider,
-          model: validated.model,
-        },
+      let combinedResult = '';
+      let chunkCount = 1;
+      const contextStr = `Book: ${project.title}. Chapter ${activeChapter.chapterNumber}: ${activeChapter.title}. ${activeChapter.summary}`.slice(
+        0,
+        2400,
+      );
+
+      if (payload.action === 'continue') {
+        const tailInput = input.length > 9000 ? input.slice(-9000) : input;
+        const res = await apiRequest<{
+          text: string;
+          providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+          quota?: QuotaSnapshot;
+        }>('/api/ai/book/assist', {
+          method: 'POST',
+          body: {
+            action: 'continue',
+            text: tailInput,
+            context: contextStr,
+            language: project.language || draftLanguage,
+            tone: project.tone || draftTone,
+            style: project.style || draftStyle,
+            provider: validated.provider,
+            model: validated.model,
+          },
+        });
+        updateQuotaSnapshot(res.quota);
+        combinedResult = res.text;
+      } else {
+        const chunks = splitSelectionIntoChunks(input, 9000);
+        chunkCount = chunks.length;
+        const chunkOutputs: string[] = [];
+        for (let i = 0; i < chunks.length; i++) {
+          if (chunks.length > 1) {
+            setAssistProgress(`Processing part ${i + 1} of ${chunks.length}...`);
+          }
+          const res = await apiRequest<{
+            text: string;
+            providerMeta: { provider: ProviderId; model: string; usedByok: boolean };
+            quota?: QuotaSnapshot;
+          }>('/api/ai/book/assist', {
+            method: 'POST',
+            body: {
+              action: payload.action,
+              text: chunks[i],
+              context:
+                chunks.length > 1
+                  ? `${contextStr} (Part ${i + 1} of ${chunks.length}; preserve exact narrative flow.)`
+                  : contextStr,
+              language: project.language || draftLanguage,
+              tone: project.tone || draftTone,
+              style: project.style || draftStyle,
+              provider: validated.provider,
+              model: validated.model,
+            },
+          });
+          updateQuotaSnapshot(res.quota);
+          chunkOutputs.push(res.text);
+        }
+
+        if (payload.action === 'summarize' && chunkOutputs.length > 1) {
+          setAssistProgress('Combining section summaries...');
+          const synth = await apiRequest<{
+            text: string;
+            quota?: QuotaSnapshot;
+          }>('/api/ai/book/assist', {
+            method: 'POST',
+            body: {
+              action: 'summarize',
+              text: chunkOutputs.join('\n\n'),
+              context: contextStr,
+              language: project.language || draftLanguage,
+              tone: project.tone || draftTone,
+              style: project.style || draftStyle,
+              provider: validated.provider,
+              model: validated.model,
+            },
+          });
+          updateQuotaSnapshot(synth.quota);
+          combinedResult = synth.text;
+        } else {
+          combinedResult = chunkOutputs.join('\n\n');
+        }
+      }
+
+      setAssistResult({
+        projectId: boundProjectId,
+        chapterId: boundChapterId,
+        chapterTitle: boundChapterTitle,
+        chapterRevision: boundRevision,
+        action: payload.action,
+        text: combinedResult,
+        originalSelection: input,
+        selectionStart: payload.selectionStart,
+        selectionEnd: payload.selectionEnd,
+        isWholeChapter: payload.isWholeChapter,
+        chunkCount,
       });
-      updateQuotaSnapshot(res.quota);
-      setAssistResult({ action, text: res.text, originalSelection: input });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Writing assistant failed.';
       setModelErrorBanner(msg);
       notify(msg, 'error');
     } finally {
       setAssisting(false);
+      setAssistProgress(null);
     }
   };
 
-  const applyAssistSuggestion = (mode: 'append' | 'replace_selection' | 'save_summary') => {
-    if (!assistResult || !activeChapter) return;
+  const applyAssistSuggestion = async (mode: 'append' | 'replace_selection' | 'save_summary') => {
+    if (!assistResult || !activeChapter || !project) return;
+    if (project.id !== assistResult.projectId || activeChapter.id !== assistResult.chapterId) {
+      notify('Switch back to the originating book & chapter before applying this suggestion.', 'error');
+      return;
+    }
+
+    const currentRevision = chapterRevisionsRef.current[activeChapter.id] || 0;
+    const currentSlice = activeChapter.content.slice(
+      assistResult.selectionStart,
+      assistResult.selectionEnd,
+    );
+    const isStale =
+      mode !== 'save_summary' &&
+      (currentRevision !== assistResult.chapterRevision ||
+        (mode === 'replace_selection' && currentSlice !== assistResult.originalSelection));
+
+    if (isStale && mode === 'replace_selection') {
+      notify('This chapter changed after the suggestion was generated. Copy the suggestion or re-run AI Assist so your edits are not overwritten.', 'error');
+      return;
+    }
+
     if (mode === 'save_summary') {
       updateChapters(
         (curr) =>
@@ -911,7 +1117,11 @@ export function BookWorkspacePage() {
         true,
       );
       notify('Saved summary to chapter notes.', 'success');
-    } else if (mode === 'append') {
+      setAssistResult(null);
+      return;
+    }
+
+    if (mode === 'append') {
       updateChapters((curr) =>
         curr.map((c) =>
           c.id === activeChapter.id
@@ -920,21 +1130,37 @@ export function BookWorkspacePage() {
         ),
       );
       notify('Appended suggestion to chapter.', 'success');
-    } else {
-      updateChapters((curr) =>
-        curr.map((c) => {
-          if (c.id !== activeChapter.id) return c;
-          if (assistResult.originalSelection && c.content.includes(assistResult.originalSelection)) {
-            return {
-              ...c,
-              content: c.content.replace(assistResult.originalSelection, assistResult.text),
-            };
-          }
-          return { ...c, content: assistResult.text };
-        }),
-      );
-      notify('Replaced selected text with suggestion.', 'success');
+      setAssistResult(null);
+      return;
     }
+
+    if (assistResult.isWholeChapter) {
+      const confirmed = await confirm({
+        title: `Replace entire "${assistResult.chapterTitle}" chapter?`,
+        message: 'This will replace all written prose in this chapter with the AI suggestion.',
+        confirmLabel: 'Replace Whole Chapter',
+        destructive: true,
+      });
+      if (!confirmed) return;
+    }
+
+    updateChapters((curr) =>
+      curr.map((c) => {
+        if (c.id !== activeChapter.id) return c;
+        const prefix = c.content.slice(0, assistResult.selectionStart);
+        const suffix = c.content.slice(assistResult.selectionEnd);
+        return {
+          ...c,
+          content: `${prefix}${assistResult.text}${suffix}`,
+        };
+      }),
+    );
+    notify(
+      assistResult.isWholeChapter
+        ? 'Replaced entire chapter with suggestion.'
+        : 'Replaced selected passage with suggestion.',
+      'success',
+    );
     setAssistResult(null);
   };
 
@@ -1152,6 +1378,7 @@ export function BookWorkspacePage() {
     if (!project) return;
     setExporting(format);
     try {
+      const { exportBookDocx, exportBookEpub, exportBookPdf } = await import('../../lib/bookExporters');
       if (format === 'pdf') {
         await exportBookPdf(project, chapters, meta, mediaMap, { printFriendly: false });
       } else if (format === 'print') {
@@ -1206,8 +1433,13 @@ export function BookWorkspacePage() {
 
   const handleRenameSubmit = async () => {
     if (!project || !renameDraft.trim()) return;
-    await renameProject(project.id, renameDraft.trim());
-    setRenamingOpen(false);
+    try {
+      await renameProject(project.id, renameDraft.trim());
+      setRenamingOpen(false);
+      notify('Book renamed.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to rename book.', 'error');
+    }
   };
 
   const handleDeleteBook = async () => {
@@ -1335,20 +1567,44 @@ export function BookWorkspacePage() {
             </div>
 
             {project && (
-              <button
-                type="button"
-                onClick={() => void saveNow(undefined, project.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
-              >
-                {savingState === 'saving' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
-                ) : savingState === 'saved' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span>{savingState === 'saving' ? 'Saving' : savingState === 'saved' ? 'Saved' : 'Save'}</span>
-              </button>
+              <>
+                <ProjectSyncStatusInline
+                  projectId={project.id}
+                  onOpenConflict={() => setConflictOpen(true)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setVersionsOpen(true)}
+                  title="Version snapshots"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Snapshots</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void saveNow(undefined, project.id).then(
+                      () => notify('Book saved.', 'success'),
+                      (err) => notify(err instanceof Error ? err.message : 'Cloud save failed.', 'error'),
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1C2232]"
+                >
+                  {projectSyncInfo?.status === 'saving' || projectSyncInfo?.status === 'syncing' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                  ) : projectSyncInfo?.status === 'synced' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {projectSyncInfo?.status === 'syncing' || projectSyncInfo?.status === 'saving'
+                      ? 'Saving'
+                      : 'Save'}
+                  </span>
+                </button>
+              </>
             )}
 
             <button
@@ -1361,6 +1617,8 @@ export function BookWorkspacePage() {
             </button>
           </div>
         </div>
+
+        <LocalDraftUploadBanner />
 
         {/* Clear Model Failure Banner (Zero silent substitution) */}
         {modelErrorBanner && (
@@ -2184,7 +2442,7 @@ export function BookWorkspacePage() {
                           curr.map((c) => (c.id === activeChapter.id ? { ...c, content: next } : c)),
                         )
                       }
-                      onAssist={(action, sel) => void handleRunAssist(action, sel)}
+                      onAssist={(payload) => void handleRunAssist(payload)}
                       assisting={assisting}
                       fontFamily={meta.layout.fontFamily}
                       countInBook={(needle, cs) => countOccurrencesInBook(chapters, needle, cs)}
@@ -2728,61 +2986,97 @@ export function BookWorkspacePage() {
                           </div>
                         </div>
 
-                        {chapters[previewPageIdx] && (
-                          <div
-                            className={`bg-white text-slate-900 rounded-lg border border-slate-300 shadow-md mx-auto w-full max-w-[460px] flex flex-col justify-between overflow-hidden ${
-                              meta.layout.fontFamily === 'sans'
-                                ? 'font-sans'
-                                : meta.layout.fontFamily === 'mono'
-                                  ? 'font-mono'
-                                  : 'font-serif'
-                            }`}
-                            style={{
-                              aspectRatio: currentPageSizeSpec.aspectCss,
-                              padding: `${Math.round(meta.layout.marginPt * 0.65)}px`,
-                            }}
-                          >
-                            <div className="space-y-3 overflow-y-auto flex-1 pr-1">
-                              {meta.layout.showHeaders && (
-                                <p className="text-[9px] text-center uppercase tracking-wider text-slate-400">
-                                  {project.title}
+                        {chapters[previewPageIdx] && (() => {
+                          const pCh = chapters[previewPageIdx];
+                          const pImg = pCh.mediaAssetId ? mediaMap.get(pCh.mediaAssetId) : undefined;
+                          const pos = pCh.imagePosition || 'top';
+                          return (
+                            <div
+                              className={`bg-white text-slate-900 rounded-lg border border-slate-300 shadow-md mx-auto w-full max-w-[460px] flex flex-col justify-between overflow-hidden ${
+                                meta.layout.fontFamily === 'sans'
+                                  ? 'font-sans'
+                                  : meta.layout.fontFamily === 'mono'
+                                    ? 'font-mono'
+                                    : 'font-serif'
+                              }`}
+                              style={{
+                                aspectRatio: currentPageSizeSpec.aspectCss,
+                                padding: `${Math.round(meta.layout.marginPt * 0.65)}px`,
+                              }}
+                            >
+                              <div className="space-y-3 overflow-y-auto flex-1 pr-1">
+                                {meta.layout.showHeaders && (
+                                  <p className="text-[9px] text-center uppercase tracking-wider text-slate-400">
+                                    {project.title}
+                                  </p>
+                                )}
+                                <div>
+                                  <p className="text-[9px] uppercase tracking-widest text-slate-400">
+                                    Chapter {pCh.chapterNumber}
+                                  </p>
+                                  <h3 className="text-lg font-bold text-slate-900 leading-tight">
+                                    {pCh.title}
+                                  </h3>
+                                </div>
+
+                                {pImg && pos === 'split' ? (
+                                  <div className="grid grid-cols-12 gap-3 items-start">
+                                    <img
+                                      src={pImg}
+                                      alt={pCh.title}
+                                      referrerPolicy="no-referrer"
+                                      className="col-span-5 w-full h-36 object-cover rounded"
+                                    />
+                                    <div
+                                      className="col-span-7 text-slate-800 whitespace-pre-wrap"
+                                      style={{
+                                        fontSize: `${Math.max(10, meta.layout.fontSizePt - 1)}px`,
+                                        lineHeight: meta.layout.lineHeight,
+                                      }}
+                                    >
+                                      {pCh.content || 'Draft this chapter to preview it here.'}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <>
+                                    {pImg && (pos === 'top' || pos === 'full') && (
+                                      <img
+                                        src={pImg}
+                                        alt={pCh.title}
+                                        referrerPolicy="no-referrer"
+                                        className={`w-full object-cover rounded ${
+                                          pos === 'full' ? 'max-h-60' : 'max-h-40'
+                                        }`}
+                                      />
+                                    )}
+                                    <div
+                                      className="text-slate-800 whitespace-pre-wrap"
+                                      style={{
+                                        fontSize: `${Math.max(10, meta.layout.fontSizePt - 1)}px`,
+                                        lineHeight: meta.layout.lineHeight,
+                                      }}
+                                    >
+                                      {pCh.content || 'Draft this chapter to preview it here.'}
+                                    </div>
+                                    {pImg && pos === 'bottom' && (
+                                      <img
+                                        src={pImg}
+                                        alt={pCh.title}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full max-h-40 object-cover rounded"
+                                      />
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                              {meta.layout.showPageNumbers && (
+                                <p className="pt-2 text-center text-[9px] text-slate-400">
+                                  Chapter {pCh.chapterNumber} preview · Print page numbers resolved on PDF export
                                 </p>
                               )}
-                              <div>
-                                <p className="text-[9px] uppercase tracking-widest text-slate-400">
-                                  Chapter {chapters[previewPageIdx].chapterNumber}
-                                </p>
-                                <h3 className="text-lg font-bold text-slate-900 leading-tight">
-                                  {chapters[previewPageIdx].title}
-                                </h3>
-                              </div>
-                              {chapters[previewPageIdx].mediaAssetId &&
-                                mediaMap.get(chapters[previewPageIdx].mediaAssetId) &&
-                                chapters[previewPageIdx].imagePosition !== 'bottom' && (
-                                  <img
-                                    src={mediaMap.get(chapters[previewPageIdx].mediaAssetId)}
-                                    alt={chapters[previewPageIdx].title}
-                                    referrerPolicy="no-referrer"
-                                    className="w-full max-h-40 object-cover rounded"
-                                  />
-                                )}
-                              <div
-                                className="text-slate-800 whitespace-pre-wrap"
-                                style={{
-                                  fontSize: `${Math.max(10, meta.layout.fontSizePt - 1)}px`,
-                                  lineHeight: meta.layout.lineHeight,
-                                }}
-                              >
-                                {chapters[previewPageIdx].content || 'Draft this chapter to preview it here.'}
-                              </div>
                             </div>
-                            {meta.layout.showPageNumbers && (
-                              <p className="pt-2 text-center text-[9px] text-slate-400 font-mono-num">
-                                {previewPageIdx + 1}
-                              </p>
-                            )}
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     </div>
                   </>
@@ -2832,10 +3126,13 @@ export function BookWorkspacePage() {
               {/* AI Writing Assistant */}
               {project && activeChapter && (
                 <div className="rounded-xl border border-slate-200 dark:border-[#242B3D] bg-white dark:bg-[#141925] p-4 space-y-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
-                    AI Writing Assistant
-                  </h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                      AI Writing Assistant
+                    </h3>
+                    <span className="text-[10px] text-slate-400">Whole chapter · or highlight text in editor</span>
+                  </div>
                   <div className="grid grid-cols-2 gap-1.5 text-xs">
                     {(
                       [
@@ -2850,7 +3147,7 @@ export function BookWorkspacePage() {
                         key={id}
                         type="button"
                         disabled={assisting || !activeChapter.content.trim()}
-                        onClick={() => void handleRunAssist(id, activeChapter.content)}
+                        onClick={() => void handleRunAssist(id)}
                         className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#242B3D] bg-slate-50 dark:bg-[#0B0F19] hover:border-indigo-500 text-slate-700 dark:text-slate-200 disabled:opacity-40 text-left"
                       >
                         {label}
@@ -2860,64 +3157,125 @@ export function BookWorkspacePage() {
 
                   {assisting && (
                     <div className="flex items-center gap-2 text-xs text-indigo-600 dark:text-indigo-400">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Thinking with {activeModelMeta?.label || activeSelection.modelId}...
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>
+                        {assistProgress || `Thinking with ${activeModelMeta?.label || activeSelection.modelId}...`}
+                      </span>
                     </div>
                   )}
 
-                  {assistResult && (
-                    <div className="rounded-lg border border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-500/10 p-3 space-y-2 text-xs">
-                      <div className="flex items-center justify-between font-semibold text-indigo-700 dark:text-indigo-300 capitalize">
-                        <span>{assistResult.action} suggestion</span>
-                        <button
-                          type="button"
-                          onClick={() => setAssistResult(null)}
-                          className="p-0.5 hover:opacity-75"
-                          aria-label="Discard suggestion"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                      <p className="max-h-48 overflow-y-auto whitespace-pre-wrap text-slate-700 dark:text-slate-200 leading-relaxed">
-                        {assistResult.text}
-                      </p>
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {assistResult.action === 'summarize' ? (
+                  {assistResult && (() => {
+                    const targetMismatch =
+                      project.id !== assistResult.projectId || activeChapter.id !== assistResult.chapterId;
+                    const currentRevision = chapterRevisionsRef.current[activeChapter.id] || 0;
+                    const currentSlice = activeChapter.content.slice(
+                      assistResult.selectionStart,
+                      assistResult.selectionEnd,
+                    );
+                    const isStale =
+                      targetMismatch ||
+                      currentRevision !== assistResult.chapterRevision ||
+                      currentSlice !== assistResult.originalSelection;
+                    return (
+                      <div className="rounded-lg border border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-500/10 p-3 space-y-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-2 font-semibold text-indigo-700 dark:text-indigo-300">
+                          <span className="capitalize">
+                            {assistResult.action} suggestion ·{' '}
+                            {assistResult.isWholeChapter
+                              ? 'Whole Chapter'
+                              : `Selection (${assistResult.originalSelection.length} chars)`}
+                            {assistResult.chunkCount > 1 ? ` · ${assistResult.chunkCount} parts` : ''}
+                          </span>
                           <button
                             type="button"
-                            onClick={() => applyAssistSuggestion('save_summary')}
-                            className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold"
+                            onClick={() => setAssistResult(null)}
+                            className="p-0.5 hover:opacity-75"
+                            aria-label="Discard suggestion"
                           >
-                            Save Summary
+                            <X className="w-3.5 h-3.5" />
                           </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => applyAssistSuggestion('append')}
-                              className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold"
-                            >
-                              Append
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => applyAssistSuggestion('replace_selection')}
-                              className="px-2.5 py-1 rounded border border-indigo-500 text-indigo-700 dark:text-indigo-300 font-semibold"
-                            >
-                              Replace
-                            </button>
-                          </>
+                        </div>
+
+                        {isStale && (
+                          <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                            {targetMismatch
+                              ? `Bound to "${assistResult.chapterTitle}" — switch back to that chapter before replacing.`
+                              : 'Chapter edited since this suggestion was generated. Copy or discard & re-run so your edits stay safe.'}
+                          </div>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => setAssistResult(null)}
-                          className="px-2.5 py-1 rounded text-slate-500 hover:underline"
-                        >
-                          Discard
-                        </button>
+
+                        {assistResult.action !== 'continue' && assistResult.action !== 'summarize' && (
+                          <div className="space-y-1">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                              Original Passage Preview
+                            </span>
+                            <p className="max-h-24 overflow-y-auto whitespace-pre-wrap rounded border border-slate-200 dark:border-[#242B3D] bg-white/70 dark:bg-[#0B0F19]/60 p-2 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                              {assistResult.originalSelection.slice(0, 800)}
+                              {assistResult.originalSelection.length > 800 ? '…' : ''}
+                            </p>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
+                            Suggested Text
+                          </span>
+                          <p className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded border border-indigo-500/20 bg-white dark:bg-[#0B0F19] p-2 text-slate-800 dark:text-slate-100 leading-relaxed">
+                            {assistResult.text}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {assistResult.action === 'summarize' ? (
+                            <button
+                              type="button"
+                              disabled={targetMismatch}
+                              onClick={() => void applyAssistSuggestion('save_summary')}
+                              className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold disabled:opacity-40"
+                            >
+                              Save Summary
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={targetMismatch}
+                                onClick={() => void applyAssistSuggestion('append')}
+                                className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold disabled:opacity-40"
+                              >
+                                Append
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isStale}
+                                onClick={() => void applyAssistSuggestion('replace_selection')}
+                                className="px-2.5 py-1 rounded border border-indigo-500 text-indigo-700 dark:text-indigo-300 font-semibold disabled:opacity-40"
+                              >
+                                {assistResult.isWholeChapter ? 'Replace Whole Chapter…' : 'Replace Selection'}
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(assistResult.text);
+                              notify('Copied suggestion to clipboard.', 'success');
+                            }}
+                            className="px-2 py-1 rounded border border-slate-200 dark:border-[#242B3D] text-slate-600 dark:text-slate-300"
+                          >
+                            Copy
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAssistResult(null)}
+                            className="px-2.5 py-1 rounded text-slate-500 hover:underline"
+                          >
+                            Discard
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
@@ -3040,6 +3398,22 @@ export function BookWorkspacePage() {
             setCropTarget(null);
           }}
           onApply={(res) => void handleApplyCrop(res)}
+        />
+      )}
+
+      {/* Sync Conflict Modal */}
+      {conflictOpen && project && (
+        <ConflictResolutionModal
+          projectId={project.id}
+          onClose={() => setConflictOpen(false)}
+        />
+      )}
+
+      {/* Snapshot History Modal */}
+      {versionsOpen && project && (
+        <ProjectVersionsModal
+          project={project}
+          onClose={() => setVersionsOpen(false)}
         />
       )}
     </StudioLayout>

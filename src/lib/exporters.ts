@@ -1,5 +1,3 @@
-import { jsPDF } from 'jspdf';
-import { Document, HeadingLevel, Packer, Paragraph, TextRun } from 'docx';
 import type { StoryProject } from '../types/storyframe';
 
 export function sanitizeFilename(title: string, ext: string): string {
@@ -48,7 +46,8 @@ export function exportStoryAsTxt(project: StoryProject): void {
   downloadBlob(new Blob([sections], { type: 'text/plain;charset=utf-8' }), sanitizeFilename(project.title, 'txt'));
 }
 
-export function exportStoryAsPdf(project: StoryProject): void {
+export async function exportStoryAsPdf(project: StoryProject): Promise<void> {
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'pt', format: 'letter' });
   const margin = 52;
   const maxWidth = doc.internal.pageSize.getWidth() - margin * 2;
@@ -100,7 +99,8 @@ export function exportStoryAsPdf(project: StoryProject): void {
 }
 
 export async function exportStoryAsDocx(project: StoryProject): Promise<void> {
-  const children: Paragraph[] = [
+  const { Document, HeadingLevel, Packer, Paragraph, TextRun } = await import('docx');
+  const children: InstanceType<typeof Paragraph>[] = [
     new Paragraph({
       text: project.title,
       heading: HeadingLevel.HEADING_1,

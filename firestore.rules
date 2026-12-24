@@ -34,6 +34,53 @@ service cloud.firestore {
       );
     }
 
+    function isValidAttribution(attr) {
+      return attr is map &&
+        attr.keys().hasAll(['provider', 'externalId', 'originalUrl', 'photographer', 'sourceName', 'cachedAt']) &&
+        attr.keys().hasOnly([
+          'provider', 'externalId', 'originalUrl', 'thumbnailUrl',
+          'photographer', 'photographerUrl', 'pageUrl',
+          'sourceName', 'sourceUrl', 'licenseNote', 'downloadLocation',
+          'cachedAt', 'expiresAt'
+        ]) &&
+        attr.provider in ['pixabay', 'unsplash'] &&
+        attr.externalId is string && attr.externalId.size() <= 120 &&
+        attr.originalUrl is string && attr.originalUrl.size() <= 1200 &&
+        attr.photographer is string && attr.photographer.size() <= 160 &&
+        attr.sourceName is string && attr.sourceName.size() <= 80 &&
+        attr.cachedAt is string && attr.cachedAt.size() <= 64;
+    }
+
+    function isValidBookMeta(meta) {
+      return meta is map &&
+        meta.keys().hasOnly([
+          'subtitle', 'authorName', 'copyrightText', 'dedication',
+          'preface', 'acknowledgements', 'authorBio', 'backCoverBlurb',
+          'genre', 'perspective', 'chapterLength', 'setting',
+          'middleArc', 'bookEndingText', 'coverMediaAssetId', 'coverAttribution',
+          'selectedProvider', 'selectedModel', 'layout'
+        ]) &&
+        (!('subtitle' in meta) || (meta.subtitle is string && meta.subtitle.size() <= 300)) &&
+        (!('authorName' in meta) || (meta.authorName is string && meta.authorName.size() <= 120)) &&
+        (!('copyrightText' in meta) || (meta.copyrightText is string && meta.copyrightText.size() <= 600)) &&
+        (!('dedication' in meta) || (meta.dedication is string && meta.dedication.size() <= 1500)) &&
+        (!('preface' in meta) || (meta.preface is string && meta.preface.size() <= 12000)) &&
+        (!('acknowledgements' in meta) || (meta.acknowledgements is string && meta.acknowledgements.size() <= 6000)) &&
+        (!('authorBio' in meta) || (meta.authorBio is string && meta.authorBio.size() <= 3000)) &&
+        (!('backCoverBlurb' in meta) || (meta.backCoverBlurb is string && meta.backCoverBlurb.size() <= 4000)) &&
+        (!('genre' in meta) || (meta.genre is string && meta.genre.size() <= 64)) &&
+        (!('perspective' in meta) || (meta.perspective is string && meta.perspective.size() <= 64)) &&
+        (!('chapterLength' in meta) || (meta.chapterLength in ['Short', 'Medium', 'Long'])) &&
+        (!('setting' in meta) || (meta.setting is string && meta.setting.size() <= 4000)) &&
+        (!('middleArc' in meta) || (meta.middleArc is string && meta.middleArc.size() <= 4000)) &&
+        (!('bookEndingText' in meta) || (meta.bookEndingText is string && meta.bookEndingText.size() <= 4000)) &&
+        (!('coverMediaAssetId' in meta) || (meta.coverMediaAssetId is string && meta.coverMediaAssetId.size() <= 160)) &&
+        (!('coverAttribution' in meta) || isValidAttribution(meta.coverAttribution)) &&
+        (!('selectedProvider' in meta) || (meta.selectedProvider is string && meta.selectedProvider.size() <= 40)) &&
+        (!('selectedModel' in meta) || (meta.selectedModel is string && meta.selectedModel.size() <= 120)) &&
+        (!('layout' in meta) || (meta.layout is map && meta.layout.keys().size() <= 20));
+    }
+
     // Entity Validation Blueprints
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'theme', 'role', 'createdAt', 'updatedAt']) &&
@@ -70,6 +117,7 @@ service cloud.firestore {
           'style', 'tone', 'audience', 'language', 'narrationStyle',
           'storyBody', 'beginning', 'mainEvents', 'climax', 'ending',
           'characters', 'scenes', 'comicPages', 'videoSettings', 'providerMeta',
+          'bookSchemaVersion', 'bookMeta',
           'wordCount', 'sceneCount', 'version', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
@@ -89,27 +137,74 @@ service cloud.firestore {
         (!('climax' in data) || (data.climax is string && data.climax.size() <= 8000)) &&
         (!('ending' in data) || (data.ending is string && data.ending.size() <= 8000)) &&
         (!('characters' in data) || (data.characters is list && data.characters.size() <= 20 && (data.characters.size() == 0 || data.characters[0] is map))) &&
-        (!('scenes' in data) || (data.scenes is list && data.scenes.size() <= 40 && (data.scenes.size() == 0 || data.scenes[0] is map))) &&
+        (!('scenes' in data) || (data.scenes is list && data.scenes.size() <= 50 && (data.scenes.size() == 0 || data.scenes[0] is map))) &&
         (!('comicPages' in data) || (data.comicPages is list && data.comicPages.size() <= 12 && (data.comicPages.size() == 0 || data.comicPages[0] is map))) &&
-        (!('videoSettings' in data) || (data.videoSettings is map && data.videoSettings.keys().size() <= 12)) &&
+        (!('videoSettings' in data) || (data.videoSettings is map && data.videoSettings.keys().size() <= 20)) &&
         (!('providerMeta' in data) || (data.providerMeta is map && data.providerMeta.keys().size() <= 8)) &&
-        data.wordCount is int && data.wordCount >= 0 && data.wordCount <= 500000 &&
-        data.sceneCount is int && data.sceneCount >= 0 && data.sceneCount <= 40 &&
-        data.version is int && data.version >= 1 && data.version <= 10000 &&
+        (!('bookSchemaVersion' in data) || (data.bookSchemaVersion is int && data.bookSchemaVersion >= 1 && data.bookSchemaVersion <= 10)) &&
+        (!('bookMeta' in data) || isValidBookMeta(data.bookMeta)) &&
+        data.wordCount is int && data.wordCount >= 0 && data.wordCount <= 5000000 &&
+        data.sceneCount is int && data.sceneCount >= 0 && data.sceneCount <= 50 &&
+        data.version is int && data.version >= 1 && data.version <= 100000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBookChapter(data) {
+      return data.keys().hasAll([
+          'projectId', 'ownerId', 'chapterNumber', 'title', 'summary', 'keyEvents',
+          'content', 'authorNotes', 'imagePrompt', 'imagePosition', 'imageCaption',
+          'characters', 'revision', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'projectId', 'ownerId', 'chapterNumber', 'title', 'summary', 'keyEvents',
+          'content', 'authorNotes', 'imagePrompt', 'mediaAssetId', 'imageAttribution',
+          'imagePosition', 'imageCaption', 'characters', 'revision', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.projectId) &&
+        isValidId(data.ownerId) &&
+        data.chapterNumber is int && data.chapterNumber >= 1 && data.chapterNumber <= 40 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.summary is string && data.summary.size() <= 4000 &&
+        data.keyEvents is string && data.keyEvents.size() <= 4000 &&
+        data.content is string && data.content.size() <= 120000 &&
+        data.authorNotes is string && data.authorNotes.size() <= 8000 &&
+        data.imagePrompt is string && data.imagePrompt.size() <= 2000 &&
+        (!('mediaAssetId' in data) || (data.mediaAssetId is string && data.mediaAssetId.size() <= 160)) &&
+        (!('imageAttribution' in data) || isValidAttribution(data.imageAttribution)) &&
+        data.imagePosition in ['top', 'bottom', 'split', 'full'] &&
+        data.imageCaption is string && data.imageCaption.size() <= 500 &&
+        data.characters is list && data.characters.size() <= 20 &&
+        data.revision is int && data.revision >= 1 && data.revision <= 100000 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidProjectVersion(data) {
       return data.keys().hasAll(['projectId', 'ownerId', 'versionNumber', 'title', 'createdAt']) &&
-        data.keys().hasOnly(['projectId', 'ownerId', 'versionNumber', 'title', 'summary', 'storyBody', 'scenes', 'note', 'createdAt']) &&
+        data.keys().hasOnly([
+          'projectId', 'ownerId', 'versionNumber', 'title', 'summary', 'storyBody',
+          'beginning', 'mainEvents', 'climax', 'ending',
+          'characters', 'scenes', 'comicPages', 'videoSettings', 'providerMeta',
+          'bookSchemaVersion', 'bookMeta', 'note', 'createdAt'
+        ]) &&
         isValidId(data.projectId) &&
         isValidId(data.ownerId) &&
-        data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 10000 &&
+        data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 100000 &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
         (!('summary' in data) || (data.summary is string && data.summary.size() <= 1200)) &&
         (!('storyBody' in data) || (data.storyBody is string && data.storyBody.size() <= 60000)) &&
-        (!('scenes' in data) || (data.scenes is list && data.scenes.size() <= 40 && (data.scenes.size() == 0 || data.scenes[0] is map))) &&
+        (!('beginning' in data) || (data.beginning is string && data.beginning.size() <= 8000)) &&
+        (!('mainEvents' in data) || (data.mainEvents is string && data.mainEvents.size() <= 16000)) &&
+        (!('climax' in data) || (data.climax is string && data.climax.size() <= 8000)) &&
+        (!('ending' in data) || (data.ending is string && data.ending.size() <= 8000)) &&
+        (!('characters' in data) || (data.characters is list && data.characters.size() <= 20 && (data.characters.size() == 0 || data.characters[0] is map))) &&
+        (!('scenes' in data) || (data.scenes is list && data.scenes.size() <= 50 && (data.scenes.size() == 0 || data.scenes[0] is map))) &&
+        (!('comicPages' in data) || (data.comicPages is list && data.comicPages.size() <= 12 && (data.comicPages.size() == 0 || data.comicPages[0] is map))) &&
+        (!('videoSettings' in data) || (data.videoSettings is map && data.videoSettings.keys().size() <= 20)) &&
+        (!('providerMeta' in data) || (data.providerMeta is map && data.providerMeta.keys().size() <= 8)) &&
+        (!('bookSchemaVersion' in data) || (data.bookSchemaVersion is int && data.bookSchemaVersion >= 1 && data.bookSchemaVersion <= 10)) &&
+        (!('bookMeta' in data) || isValidBookMeta(data.bookMeta)) &&
         (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
         data.createdAt is timestamp;
     }
@@ -218,11 +313,42 @@ service cloud.firestore {
             'style', 'tone', 'audience', 'language', 'narrationStyle',
             'storyBody', 'beginning', 'mainEvents', 'climax', 'ending',
             'characters', 'scenes', 'comicPages', 'videoSettings', 'providerMeta',
+            'bookSchemaVersion', 'bookMeta',
             'wordCount', 'sceneCount', 'version', 'updatedAt'
           ])
         )
       );
       allow delete: if isVerifiedUser() && isValidId(projectId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // Book Chapters Subcollection (Master Gate checks parent Project ownership)
+      match /chapters/{chapterId} {
+        allow get: if isSignedIn() && isValidId(projectId) && isValidId(chapterId) && (
+          isAdmin() || get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+        );
+        allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidId(projectId) && isValidId(chapterId) &&
+          isValidBookChapter(incoming()) &&
+          incoming().projectId == projectId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow update: if isVerifiedUser() && isValidId(projectId) && isValidId(chapterId) &&
+          isValidBookChapter(incoming()) && (
+            isAdmin() || (
+              existing().ownerId == request.auth.uid &&
+              incoming().ownerId == existing().ownerId &&
+              incoming().projectId == existing().projectId &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().updatedAt == request.time &&
+              get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidId(projectId) && isValidId(chapterId) && (
+          isAdmin() || existing().ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+        );
+      }
 
       // Project Versions Subcollection (Master Gate checks parent Project ownership)
       match /versions/{versionId} {
@@ -238,8 +364,29 @@ service cloud.firestore {
           get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
         allow update: if false;
         allow delete: if isVerifiedUser() && isValidId(projectId) && isValidId(versionId) && (
-          isAdmin() || get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+          isAdmin() || existing().ownerId == request.auth.uid ||
+          get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
         );
+
+        // Immutable Version Chapter Snapshots
+        match /chapters/{chapterId} {
+          allow get: if isSignedIn() && isValidId(projectId) && isValidId(versionId) && isValidId(chapterId) && (
+            isAdmin() || get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+          );
+          allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+          allow create: if isVerifiedUser() && isValidId(projectId) && isValidId(versionId) && isValidId(chapterId) &&
+            isValidBookChapter(incoming()) &&
+            incoming().projectId == projectId &&
+            incoming().ownerId == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+          allow update: if false;
+          allow delete: if isVerifiedUser() && isValidId(projectId) && isValidId(versionId) && isValidId(chapterId) && (
+            isAdmin() || existing().ownerId == request.auth.uid ||
+            get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+          );
+        }
       }
     }
 
